@@ -1,4 +1,3 @@
-
 name: BNH Schusssektoren - Windows Engine
 
 on:
@@ -29,11 +28,11 @@ jobs:
            #include <thread>
           +#include <algorithm>
           +#include <cmath>
-           
+
            #include "ai_balls.h"
            #include "ai_ship.h"
-          @@ -560,6 +562,112 @@
-           
+          @@ -560,6 +562,159 @@
+
                if (!debugDrawToggle)
                {
           +        // Normal gameplay: show only the player's firing sectors, without the
@@ -47,14 +46,17 @@ jobs:
           +        {
           +            bool enabled;
           +            uint32_t opacity;
+          +            float clearance;
           +        };
           +        static const SectorSettings settings = [] {
           +            const auto ini = fio->OpenIniFile(core.EngineIniFileName());
           +            if (!ini)
-          +                return SectorSettings{true, 85u};
+          +                return SectorSettings{true, 85u, 1.0f};
+          +            const float clearance = ini->GetFloat("cannon_sectors", "clearance", 1.0f);
           +            return SectorSettings{
           +                ini->GetInt("cannon_sectors", "enabled", 1) != 0,
-          +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 85), 0, 255))};
+          +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 85), 0, 255)),
+          +                std::isfinite(clearance) ? std::clamp(clearance, 0.0f, 100.0f) : 1.0f};
           +        }();
           +        if (!settings.enabled || settings.opacity == 0)
           +            return;
@@ -114,19 +116,63 @@ jobs:
           +            const auto color = enemyInRange ? ARGB(settings.opacity, 255, 0, 0)
           +                                            : ARGB(settings.opacity, 255, 255, 255);
           +
-          +            // Match the existing 3D debug geometry and tessellate at most
-          +            // 2.5 degrees per triangle, with an exact final sector boundary.
-          +            const int segments = std::max(1, static_cast<int>(ceilf(width / (PId2 / 36.0f))));
-          +            const float start = middleAngle - width * 0.5f;
+          +            // Clip the sector to a straight line one metre beyond this
+          +            // battery's cannon locators, measured in its firing direction.
+          +            // Use all locators so damage cannot move the visible inner edge.
+          +            const float dirX = sinf(middleAngle);
+          +            const float dirZ = cosf(middleAngle);
+          +            float frontOfBattery = 0.0f;
+          +            bool validCannonPosition = false;
+          +            for (const auto &cannon : bort.aCannons)
+          +            {
+          +                const CVECTOR cannonPos = cannon.GetPos();
+          +                const float projected = (cannonPos.x - center.x) * dirX +
+          +                                        (cannonPos.z - center.z) * dirZ;
+          +                if (std::isfinite(projected))
+          +                {
+          +                    frontOfBattery = std::max(frontOfBattery, projected);
+          +                    validCannonPosition = true;
+          +                }
+          +            }
+          +            if (!validCannonPosition)
+          +                continue;
+          +            const float cutDistance = frontOfBattery + settings.clearance;
+          +            if (cutDistance >= distance)
+          +                continue;
+          +
+          +            // Intersect the actual sector with the half-plane beyond the
+          +            // cannon battery. Its original outer arc and firing angles
+          +            // remain unchanged; only the area nearest the ship is hidden.
+          +            const float halfAngle = std::min(width * 0.5f, acosf(std::clamp(cutDistance / distance, 0.0f, 1.0f)));
+          +            if (halfAngle <= 0.0f)
+          +                continue;
+          +            const float visibleWidth = 2.0f * halfAngle;
+          +            const int segments = std::max(1, static_cast<int>(ceilf(visibleWidth / (PId2 / 36.0f))));
+          +            const float start = middleAngle - halfAngle;
+          +            const auto point = [&](float angle, float radius) -> CVECTOR {
+          +                return {center.x + radius * sinf(angle), center.y, center.z + radius * cosf(angle)};
+          +            };
+          +            const auto innerRadius = [&](float angle) -> float {
+          +                const float cosDelta = std::max(0.000001f, cosf(angle - middleAngle));
+          +                return std::min(distance, cutDistance / cosDelta);
+          +            };
+          +            const uint32_t vertexColor = static_cast<uint32_t>(color);
           +            for (int i = 0; i < segments; ++i)
           +            {
-          +                const float a = start + width * static_cast<float>(i) / segments;
-          +                const float b = start + width * static_cast<float>(i + 1) / segments;
-          +                const CVECTOR p1(center.x + distance * sinf(a), center.y, center.z + distance * cosf(a));
-          +                const CVECTOR p2(center.x + distance * sinf(b), center.y, center.z + distance * cosf(b));
-          +                verts.push_back({center, static_cast<uint32_t>(color)});
-          +                verts.push_back({p1, static_cast<uint32_t>(color)});
-          +                verts.push_back({p2, static_cast<uint32_t>(color)});
+          +                const float a = start + visibleWidth * static_cast<float>(i) / segments;
+          +                const float b = start + visibleWidth * static_cast<float>(i + 1) / segments;
+          +                const CVECTOR innerA = point(a, innerRadius(a));
+          +                const CVECTOR innerB = point(b, innerRadius(b));
+          +                const CVECTOR outerA = point(a, distance);
+          +                const CVECTOR outerB = point(b, distance);
+          +
+          +                // Two triangles per strip, no vertex at the ship centre.
+          +                verts.push_back({innerA, vertexColor});
+          +                verts.push_back({outerA, vertexColor});
+          +                verts.push_back({outerB, vertexColor});
+          +                verts.push_back({innerA, vertexColor});
+          +                verts.push_back({outerB, vertexColor});
+          +                verts.push_back({innerB, vertexColor});
           +            }
           +        }
           +
@@ -144,7 +190,7 @@ jobs:
           +        // Keep the original developer-only display unchanged when requested.
                    return;
                }
-           
+
           STORM_PATCH
           git apply --check "$RUNNER_TEMP/cannon-sectors.patch"
           git apply "$RUNNER_TEMP/cannon-sectors.patch"
@@ -181,6 +227,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-Windows-x64
+          name: BNH-Schusssektoren-v2-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

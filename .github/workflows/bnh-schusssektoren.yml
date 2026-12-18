@@ -24,15 +24,20 @@ jobs:
           cat > "$RUNNER_TEMP/cannon-sectors.patch" <<'STORM_PATCH'
           --- a/src/libs/sea_ai/src/ai_ship_cannon_controller.cpp
           +++ b/src/libs/sea_ai/src/ai_ship_cannon_controller.cpp
-          @@ -1,4 +1,6 @@
+          @@ -1,8 +1,11 @@
            #include <thread>
           +#include <algorithm>
           +#include <cmath>
-
+           
            #include "ai_balls.h"
            #include "ai_ship.h"
-          @@ -560,6 +562,159 @@
-
+           #include "math_inlines.h"
+          +#include "sea_base.h"
+           
+           float AIShipCannonController::fMaxCannonDamageDistance = 1.0f;
+           float AIShipCannonController::fMaxCannonDamageRadiusPoint = 1.0f;
+          @@ -560,6 +563,206 @@
+           
                if (!debugDrawToggle)
                {
           +        // Normal gameplay: show only the player's firing sectors, without the
@@ -47,18 +52,27 @@ jobs:
           +            bool enabled;
           +            uint32_t opacity;
           +            float clearance;
+          +            float height;
           +        };
           +        static const SectorSettings settings = [] {
           +            const auto ini = fio->OpenIniFile(core.EngineIniFileName());
           +            if (!ini)
-          +                return SectorSettings{true, 85u, 1.0f};
-          +            const float clearance = ini->GetFloat("cannon_sectors", "clearance", 1.0f);
+          +                return SectorSettings{true, 85u, 3.0f, 1.0f};
+          +            const float clearance = ini->GetFloat("cannon_sectors", "clearance", 3.0f);
+          +            const float height = ini->GetFloat("cannon_sectors", "height", 1.0f);
           +            return SectorSettings{
           +                ini->GetInt("cannon_sectors", "enabled", 1) != 0,
           +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 85), 0, 255)),
-          +                std::isfinite(clearance) ? std::clamp(clearance, 0.0f, 100.0f) : 1.0f};
+          +                std::isfinite(clearance) ? std::clamp(clearance, 0.0f, 100.0f) : 3.0f,
+          +                std::isfinite(height) ? std::clamp(height, 0.1f, 10.0f) : 1.0f};
           +        }();
           +        if (!settings.enabled || settings.opacity == 0)
+          +            return;
+          +
+          +        // The ocean is drawn before the AI sea pass. Use its current wave
+          +        // heights to keep the overlay above the moving water.
+          +        auto *const sea = static_cast<SEA_BASE *>(core.GetEntityPointer(core.GetEntityId("sea")));
+          +        if (!sea)
           +            return;
           +
           +        auto *const character = ship->GetACharacter();
@@ -116,7 +130,7 @@ jobs:
           +            const auto color = enemyInRange ? ARGB(settings.opacity, 255, 0, 0)
           +                                            : ARGB(settings.opacity, 255, 255, 255);
           +
-          +            // Clip the sector to a straight line one metre beyond this
+          +            // Clip the sector to a straight line clearance metres beyond this
           +            // battery's cannon locators, measured in its firing direction.
           +            // Use all locators so damage cannot move the visible inner edge.
           +            const float dirX = sinf(middleAngle);
@@ -147,50 +161,88 @@ jobs:
           +            if (halfAngle <= 0.0f)
           +                continue;
           +            const float visibleWidth = 2.0f * halfAngle;
-          +            const int segments = std::max(1, static_cast<int>(ceilf(visibleWidth / (PId2 / 36.0f))));
+          +            // Subdivide both along the arc and along the firing direction.
+          +            // Use a roughly five-metre grid with bounded work for long ranges.
+          +            const float meshStep = 5.0f;
+          +            const int segments = static_cast<int>(std::clamp(
+          +                ceilf(std::max(visibleWidth / (PId2 / 36.0f), distance * visibleWidth / meshStep)),
+          +                1.0f, 128.0f));
+          +            const int radialSegments = static_cast<int>(std::clamp(
+          +                ceilf((distance - cutDistance) / meshStep), 1.0f, 192.0f));
           +            const float start = middleAngle - halfAngle;
           +            const auto point = [&](float angle, float radius) -> CVECTOR {
-          +                return {center.x + radius * sinf(angle), center.y, center.z + radius * cosf(angle)};
+          +                const float x = center.x + radius * sinf(angle);
+          +                const float z = center.z + radius * cosf(angle);
+          +                const float waveHeight = sea->WaveXZ(x, z);
+          +                return {x, (std::isfinite(waveHeight) ? waveHeight : 0.0f) + settings.height, z};
           +            };
           +            const auto innerRadius = [&](float angle) -> float {
           +                const float cosDelta = std::max(0.000001f, cosf(angle - middleAngle));
           +                return std::min(distance, cutDistance / cosDelta);
           +            };
           +            const uint32_t vertexColor = static_cast<uint32_t>(color);
-          +            for (int i = 0; i < segments; ++i)
+          +            // Sample each grid vertex only once, sharing adjacent cells.
+          +            std::vector<CVECTOR> previous(segments + 1), current(segments + 1);
+          +            for (int row = 0; row <= radialSegments; ++row)
           +            {
-          +                const float a = start + visibleWidth * static_cast<float>(i) / segments;
-          +                const float b = start + visibleWidth * static_cast<float>(i + 1) / segments;
-          +                const CVECTOR innerA = point(a, innerRadius(a));
-          +                const CVECTOR innerB = point(b, innerRadius(b));
-          +                const CVECTOR outerA = point(a, distance);
-          +                const CVECTOR outerB = point(b, distance);
-          +
-          +                // Two triangles per strip, no vertex at the ship centre.
-          +                verts.push_back({innerA, vertexColor});
-          +                verts.push_back({outerA, vertexColor});
-          +                verts.push_back({outerB, vertexColor});
-          +                verts.push_back({innerA, vertexColor});
-          +                verts.push_back({outerB, vertexColor});
-          +                verts.push_back({innerB, vertexColor});
+          +                const float t = static_cast<float>(row) / radialSegments;
+          +                for (int i = 0; i <= segments; ++i)
+          +                {
+          +                    const float angle = start + visibleWidth * static_cast<float>(i) / segments;
+          +                    const float inner = innerRadius(angle);
+          +                    const float radius = row == radialSegments ? distance : inner + (distance - inner) * t;
+          +                    current[i] = point(angle, radius);
+          +                }
+          +                if (row > 0)
+          +                {
+          +                    for (int i = 0; i < segments; ++i)
+          +                    {
+          +                        verts.push_back({previous[i], vertexColor});
+          +                        verts.push_back({current[i], vertexColor});
+          +                        verts.push_back({current[i + 1], vertexColor});
+          +                        verts.push_back({previous[i], vertexColor});
+          +                        verts.push_back({current[i + 1], vertexColor});
+          +                        verts.push_back({previous[i + 1], vertexColor});
+          +                    }
+          +                }
+          +                previous.swap(current);
           +            }
           +        }
           +
           +        if (!verts.empty())
           +        {
+          +            auto *const rs = AIHelper::pRS;
           +            CMatrix oldWorld;
-          +            AIHelper::pRS->GetTransform(D3DTS_WORLD, oldWorld);
-          +            AIHelper::pRS->SetTransform(D3DTS_WORLD, CMatrix());
-          +            // Use the existing shader which already works in the user's game.
-          +            AIHelper::pRS->DrawPrimitiveUP(D3DPT_TRIANGLELIST, D3DFVF_XYZ | D3DFVF_DIFFUSE,
-          +                                         static_cast<uint32_t>(verts.size() / 3), verts.data(),
-          +                                         sizeof(SectorVertex), "ShipCannonAngles");
-          +            AIHelper::pRS->SetTransform(D3DTS_WORLD, oldWorld);
+          +            rs->GetTransform(D3DTS_WORLD, oldWorld);
+          +            rs->SetTransform(D3DTS_WORLD, CMatrix());
+          +
+          +            // SeaLocatorsShow is an existing unlit alpha-blended technique
+          +            // with ZWrite disabled. Explicitly enable depth testing so an
+          +            // opaque hull, sail or island in front occludes the sector.
+          +            // Restore every render state that we set outside the technique.
+          +            uint32_t oldZEnable = D3DZB_TRUE, oldZFunc = D3DCMP_LESSEQUAL;
+          +            uint32_t oldCull = D3DCULL_CCW, oldFog = 0;
+          +            rs->GetRenderState(D3DRS_ZENABLE, &oldZEnable);
+          +            rs->GetRenderState(D3DRS_ZFUNC, &oldZFunc);
+          +            rs->GetRenderState(D3DRS_CULLMODE, &oldCull);
+          +            rs->GetRenderState(D3DRS_FOGENABLE, &oldFog);
+          +            rs->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+          +            rs->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+          +            rs->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+          +            rs->SetRenderState(D3DRS_FOGENABLE, 0);
+          +            rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, D3DFVF_XYZ | D3DFVF_DIFFUSE,
+          +                                 static_cast<uint32_t>(verts.size() / 3), verts.data(),
+          +                                 sizeof(SectorVertex), "SeaLocatorsShow");
+          +            rs->SetRenderState(D3DRS_FOGENABLE, oldFog);
+          +            rs->SetRenderState(D3DRS_CULLMODE, oldCull);
+          +            rs->SetRenderState(D3DRS_ZFUNC, oldZFunc);
+          +            rs->SetRenderState(D3DRS_ZENABLE, oldZEnable);
+          +            rs->SetTransform(D3DTS_WORLD, oldWorld);
           +        }
           +        // Keep the original developer-only display unchanged when requested.
                    return;
                }
-
+           
           STORM_PATCH
           git apply --check "$RUNNER_TEMP/cannon-sectors.patch"
           git apply "$RUNNER_TEMP/cannon-sectors.patch"
@@ -227,6 +279,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v2-Windows-x64
+          name: BNH-Schusssektoren-v3-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

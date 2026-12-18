@@ -36,7 +36,7 @@ jobs:
            
            float AIShipCannonController::fMaxCannonDamageDistance = 1.0f;
            float AIShipCannonController::fMaxCannonDamageRadiusPoint = 1.0f;
-          @@ -560,6 +563,166 @@
+          @@ -560,6 +563,171 @@
            
                if (!debugDrawToggle)
                {
@@ -133,7 +133,12 @@ jobs:
           +            }
           +            if (!validCannonPosition)
           +                continue;
-          +            const float cutDistance = frontOfBattery + settings.clearance;
+          +            // The forward battery is "cannonf"; the rear battery is "cannonb".
+          +            // Only the visual inner edge changes, never the firing range.
+          +            const float clearance = storm::iEquals(bort.sName, "cannonf") ? settings.bowClearance
+          +                                  : storm::iEquals(bort.sName, "cannonb") ? settings.sternClearance
+          +                                                                        : settings.clearance;
+          +            const float cutDistance = frontOfBattery + clearance;
           +            if (cutDistance >= distance)
           +                continue;
           +
@@ -245,7 +250,7 @@ jobs:
                        {
           --- /dev/null
           +++ b/src/libs/sea/include/cannon_sector_render.h
-          @@ -0,0 +1,125 @@
+          @@ -0,0 +1,134 @@
           +#pragma once
           +
           +#include <algorithm>
@@ -265,6 +270,8 @@ jobs:
           +        bool enabled;
           +        uint32_t opacity;
           +        float clearance;
+          +        float bowClearance;
+          +        float sternClearance;
           +        float height;
           +        bool waterMask;
           +    };
@@ -274,14 +281,21 @@ jobs:
           +        static const Settings settings = [] {
           +            const auto ini = fio->OpenIniFile(core.EngineIniFileName());
           +            if (!ini)
-          +                return Settings{true, 13u, 5.0f, 4.5f, true};
-          +            const float clearance = ini->GetFloat("cannon_sectors", "clearance", 5.0f);
-          +            const float height = ini->GetFloat("cannon_sectors", "height", 4.5f);
+          +                return Settings{true, 13u, 5.0f, 7.0f, 4.0f, 7.5f, true};
+          +            const float clearanceValue = ini->GetFloat("cannon_sectors", "clearance", 5.0f);
+          +            const float clearance = std::isfinite(clearanceValue) ? std::clamp(clearanceValue, 0.0f, 100.0f) : 5.0f;
+          +            const float bowDefault = std::clamp(clearance + 2.0f, 0.0f, 100.0f);
+          +            const float sternDefault = std::clamp(clearance - 1.0f, 0.0f, 100.0f);
+          +            const float bow = ini->GetFloat("cannon_sectors", "bow_clearance", bowDefault);
+          +            const float stern = ini->GetFloat("cannon_sectors", "stern_clearance", sternDefault);
+          +            const float height = ini->GetFloat("cannon_sectors", "height", 7.5f);
           +            return Settings{
           +                ini->GetInt("cannon_sectors", "enabled", 1) != 0,
           +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 13), 0, 255)),
-          +                std::isfinite(clearance) ? std::clamp(clearance, 0.0f, 100.0f) : 5.0f,
-          +                std::isfinite(height) ? std::clamp(height, 0.0f, 10.0f) : 4.5f,
+          +                clearance,
+          +                std::isfinite(bow) ? std::clamp(bow, 0.0f, 100.0f) : bowDefault,
+          +                std::isfinite(stern) ? std::clamp(stern, 0.0f, 100.0f) : sternDefault,
+          +                std::isfinite(height) ? std::clamp(height, 0.0f, 10.0f) : 7.5f,
           +                ini->GetInt("cannon_sectors", "water_mask", 1) != 0};
           +        }();
           +        return settings;
@@ -407,6 +421,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v6-Windows-x64
+          name: BNH-Schusssektoren-v7-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

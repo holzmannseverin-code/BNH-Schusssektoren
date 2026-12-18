@@ -508,6 +508,66 @@ jobs:
                }
            
                for (int32_t n = 0; n < m_nShipQuantity; n++)
+          --- a/src/libs/worldmap/src/wdm_wind_rose.cpp
+          +++ b/src/libs/worldmap/src/wdm_wind_rose.cpp
+          @@ -18,9 +18,9 @@
+           {
+               shadowTexture = -1;
+               CMatrix mscale, mrot(0.0f, 3.1415926536f, 0.0f);
+          -    mscale.m[0][0] = 0.028f;
+          -    mscale.m[1][1] = 0.028f;
+          -    mscale.m[2][2] = 0.028f;
+          +    mscale.m[0][0] = 0.0168f;
+          +    mscale.m[1][1] = 0.0168f;
+          +    mscale.m[2][2] = 0.0168f;
+               mtx.EqMultiply(mrot, mscale);
+               shadowTexture = wdmObjects->rs->TextureCreate("WorldMap\\Geometry\\compass_shadow.tga");
+           }
+          @@ -44,7 +44,7 @@
+               rs->GetTransform(D3DTS_PROJECTION, oldPrj);
+               view.Transposition();
+               const auto kDef = rs->GetHeightDeformator();
+          -    mtx.SetPosition(view * CVECTOR(0.34f, -0.247f * kDef, 10.0f));
+          +    mtx.SetPosition(view * CVECTOR(0.395f, -0.298f * kDef, 10.0f));
+           
+               float scrw, scrh;
+               wdmObjects->GetVPSize(scrw, scrh);
+          --- a/src/libs/worldmap/src/wdm_wind_ui.cpp
+          +++ b/src/libs/worldmap/src/wdm_wind_ui.cpp
+          @@ -9,6 +9,8 @@
+           //============================================================================================
+           
+           #include "wdm_wind_ui.h"
+          +
+          +#include <cmath>
+           
+           #include "core.h"
+           
+          @@ -440,7 +442,24 @@
+               sprintf_s(tbuf, sizeof(tbuf) - 1, "%i %s %i", wdmObjects->wm->day, month[wdmObjects->wm->mon - 1],
+                         wdmObjects->wm->year);
+               tbuf[sizeof(tbuf) - 1] = 0;
+          +    // Make the date more legible while keeping the original calendar frame.
+          +    // Longer month names are fitted to the available width.
+          +    const float originalDateScale = dateText.fScale;
+          +    const auto originalDateY = dateText.pos.y;
+          +    if (dateText.nFont >= 0 && originalDateScale > 0.f)
+          +    {
+          +        float dateScale = originalDateScale * 1.25f;
+          +        const float maxDateWidth = frameWidth - 4.f * resizeRatio;
+          +        const float textWidth = static_cast<float>(rs->StringWidth(tbuf, dateText.nFont, dateScale));
+          +        if (maxDateWidth > 0.f && textWidth > maxDateWidth)
+          +            dateScale *= maxDateWidth / textWidth;
+          +        dateText.pos.y -= static_cast<int32_t>(std::round(
+          +            0.5f * rs->CharHeight(dateText.nFont) * (dateScale - originalDateScale)));
+          +        dateText.fScale = dateScale;
+          +    }
+               dateText.Print(tbuf);
+          +    dateText.fScale = originalDateScale;
+          +    dateText.pos.y = originalDateY;
+           
+               // Drawing a moral bar
+               rs->TextureSet(0, moraleBarTx);
           STORM_PATCH
           git apply --check "$RUNNER_TEMP/cannon-sectors.patch"
           git apply "$RUNNER_TEMP/cannon-sectors.patch"
@@ -544,6 +604,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v10-Windows-x64
+          name: BNH-Schusssektoren-v11-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

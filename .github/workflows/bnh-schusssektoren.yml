@@ -387,8 +387,9 @@ jobs:
           +}
           --- a/src/libs/battle_interface/src/sea/battle_ship_sign.cpp
           +++ b/src/libs/battle_interface/src/sea/battle_ship_sign.cpp
-          @@ -1,4 +1,8 @@
+          @@ -1,4 +1,9 @@
            #include "battle_ship_sign.h"
+          +#include "bottom_hud_scale.h"
           +
           +#include <algorithm>
           +#include <array>
@@ -396,7 +397,7 @@ jobs:
            
            #include "core.h"
            
-          @@ -60,6 +64,13 @@
+          @@ -60,6 +65,13 @@
            
                FillVertexBuffer();
            
@@ -410,7 +411,7 @@ jobs:
                if (m_nVBufID != -1 && m_nIBufID != -1)
                {
                    int32_t nStartV = 0;
-          @@ -83,12 +94,16 @@
+          @@ -83,12 +95,16 @@
                    }
                    nStartV += m_nBackSquareQ * 4;
            
@@ -431,12 +432,10 @@ jobs:
                    }
                    nStartV += m_nShipStateSquareQ * 4;
            
-          @@ -100,6 +115,76 @@
-                                         m_nShipClassSquareQ * 2, "battle_alphacutcolor");
-                   }
+          @@ -102,22 +118,96 @@
                    nStartV += m_nShipClassSquareQ * 4;
-          +    }
-          +
+               }
+           
           +    if (showMainBars)
           +    {
           +        // Use the same current stats as the sea interface, including per-ship
@@ -501,13 +500,68 @@ jobs:
           +            rect(left + edge, top + edge, left + edge + (width - 2.f * edge) * values[i],
           +                 top + height - edge, colors[i]);
           +        }
+          +        bottom_hud::ScaleVertices(vertices.data(), count,
+          +                                  static_cast<float>(m_pRS->GetScreenSize().y));
           +        if (count > 0)
           +            m_pRS->DrawPrimitiveUP(D3DPT_TRIANGLELIST, BI_COLORONLY_VERTEX_FORMAT,
           +                                   static_cast<uint32_t>(count / 3), vertices.data(), sizeof(BI_COLORONLY_VERTEX),
           +                                   "battle_only_color");
-               }
-           
+          +    }
+          +
                for (int32_t n = 0; n < m_nShipQuantity; n++)
+               {
+                   if (m_Ship[n].pASailorQuantity)
+                   {
+          -            m_pRS->ExtPrint(m_idSailorFont, m_dwSailorFontColor, 0, PR_ALIGN_CENTER, true, m_fSailorFontScale, 0, 0,
+          +            m_pRS->ExtPrint(m_idSailorFont, m_dwSailorFontColor, 0, PR_ALIGN_CENTER, true, m_fSailorFontScale * bottom_hud::scale, 0, 0,
+                                       // shadow
+          -                            static_cast<int32_t>(m_Ship[n].pntPos.x) + m_SailorFontOffset.x,
+          -                            static_cast<int32_t>(m_Ship[n].pntPos.y) + m_SailorFontOffset.y, "%d",
+          +                            bottom_hud::Round(bottom_hud::X(m_Ship[n].pntPos.x + m_SailorFontOffset.x)),
+          +                            bottom_hud::Round(bottom_hud::Y(m_Ship[n].pntPos.y + m_SailorFontOffset.y,
+          +                                static_cast<float>(m_pRS->GetScreenSize().y))), "%d",
+                                       static_cast<int32_t>(atof(m_Ship[n].pASailorQuantity->GetThisAttr())));
+                   }
+                   if (!m_Ship[n].sShipName.empty())
+                   {
+          -            m_pRS->ExtPrint(m_idShipNameFont, m_dwShipNameFontColor, 0, PR_ALIGN_CENTER, true, m_fShipNameFontScale, 0,
+          +            m_pRS->ExtPrint(m_idShipNameFont, m_dwShipNameFontColor, 0, PR_ALIGN_CENTER, true, m_fShipNameFontScale * bottom_hud::scale, 0,
+                                       0, // font shadow
+          -                            static_cast<int32_t>(m_Ship[n].pntPos.x) + m_ShipNameFontOffset.x,
+          -                            static_cast<int32_t>(m_Ship[n].pntPos.y) + m_ShipNameFontOffset.y, "%s",
+          +                            bottom_hud::Round(bottom_hud::X(m_Ship[n].pntPos.x + m_ShipNameFontOffset.x)),
+          +                            bottom_hud::Round(bottom_hud::Y(m_Ship[n].pntPos.y + m_ShipNameFontOffset.y,
+          +                                static_cast<float>(m_pRS->GetScreenSize().y))), "%s",
+                                       m_Ship[n].sShipName.c_str());
+                   }
+               }
+          @@ -135,6 +225,7 @@
+               m_pARoot = pRoot;
+           
+               m_pCommandList = new BIShipCommandList(m_idHostEntity, pRoot, m_pRS);
+          +    m_pCommandList->ScaleBottomLeftHud();
+           
+               // default value
+               m_nBackTextureID = -1;
+          @@ -594,6 +685,8 @@
+                   // vn += WriteSquareToVBuff( &pV[vn], m_rShipClassUV, m_dwShipClassColor, m_Ship[n].pntPos+m_pntShipClassOffset,
+                   // m_pntShipClassIconSize );
+           
+          +        bottom_hud::ScaleVertices(pV, static_cast<std::size_t>(vn),
+          +                                  static_cast<float>(m_pRS->GetScreenSize().y));
+                   m_pRS->UnLockVertexBuffer(m_nVBufID);
+               }
+           }
+          @@ -715,7 +808,8 @@
+               if (n < 0 || n >= m_nShipQuantity)
+                   n = 0;
+               m_nCurrentShipIndex = n;
+          -    return static_cast<int32_t>(m_Ship[n].pntPos.y) + m_nCommandListVerticalOffset;
+          +    const float top = m_Ship[n].pntPos.y + m_nCommandListVerticalOffset;
+          +    return bottom_hud::Round(bottom_hud::Y(top, static_cast<float>(m_pRS->GetScreenSize().y)));
+           }
+           
+           int32_t BIShipIcon::GetCurrentCommandCharacterIndex()
           --- a/src/libs/worldmap/src/wdm_wind_rose.cpp
           +++ b/src/libs/worldmap/src/wdm_wind_rose.cpp
           @@ -18,9 +18,9 @@
@@ -568,6 +622,177 @@ jobs:
            
                // Drawing a moral bar
                rs->TextureSet(0, moraleBarTx);
+          --- /dev/null
+          +++ b/src/libs/battle_interface/include/bottom_hud_scale.h
+          @@ -0,0 +1,37 @@
+          +#pragma once
+          +
+          +#include <cmath>
+          +#include <cstddef>
+          +#include <cstdint>
+          +
+          +// Scale the land and sea lower-left HUD around the screen's lower-left
+          +// corner. Portraits, bars and commands stay in the same relative positions.
+          +namespace bottom_hud
+          +{
+          +    inline constexpr float scale = 1.5f;
+          +
+          +    inline float X(float x)
+          +    {
+          +        return x * scale;
+          +    }
+          +
+          +    inline float Y(float y, float screenBottom)
+          +    {
+          +        return screenBottom + (y - screenBottom) * scale;
+          +    }
+          +
+          +    inline int32_t Round(float value)
+          +    {
+          +        return static_cast<int32_t>(std::lround(value));
+          +    }
+          +
+          +    template<class Vertex>
+          +    inline void ScaleVertices(Vertex *vertices, std::size_t count, float screenBottom)
+          +    {
+          +        for (std::size_t i = 0; i < count; ++i)
+          +        {
+          +            vertices[i].pos.x = X(vertices[i].pos.x);
+          +            vertices[i].pos.y = Y(vertices[i].pos.y, screenBottom);
+          +        }
+          +    }
+          +}
+          --- a/src/libs/battle_interface/src/land/battle_man_sign.cpp
+          +++ b/src/libs/battle_interface/src/land/battle_man_sign.cpp
+          @@ -1,4 +1,5 @@
+           #include "battle_man_sign.h"
+          +#include "bottom_hud_scale.h"
+           #include "bi_utils.h"
+           #include "battle_man_command.h"
+           #include "core.h"
+          @@ -146,6 +147,7 @@
+               m_pARoot = pRoot;
+           
+               m_pCommandList = new BIManCommandList(m_idHostEntity, pRoot, m_pRS);
+          +    m_pCommandList->ScaleBottomLeftHud();
+           
+               // default value
+               m_nBackTextureID = -1;
+          @@ -590,6 +592,8 @@
+                                                            0.f, 0.f, GetProgressGunCharge(n));
+                   }
+           
+          +        bottom_hud::ScaleVertices(pV, static_cast<std::size_t>(vn),
+          +                                  static_cast<float>(m_pRS->GetScreenSize().y));
+                   m_pRS->UnLockVertexBuffer(m_nVBufID);
+               }
+           }
+          @@ -708,7 +712,8 @@
+               auto n = m_nCurrentManIndex;
+               if (n < 0 || n >= m_nManQuantity)
+                   n = 0;
+          -    return static_cast<int32_t>(m_Man[n].pntPos.y) + m_nCommandListVerticalOffset;
+          +    const float top = m_Man[n].pntPos.y + m_nCommandListVerticalOffset;
+          +    return bottom_hud::Round(bottom_hud::Y(top, static_cast<float>(m_pRS->GetScreenSize().y)));
+           }
+           
+           int32_t BIManSign::GetCurrentCommandCharacterIndex() const
+          --- a/src/libs/battle_interface/src/battle_command.h
+          +++ b/src/libs/battle_interface/src/battle_command.h
+          @@ -46,6 +46,7 @@
+               void SetUpDown(bool bUp, bool bDown);
+           
+               virtual void Init();
+          +    void ScaleBottomLeftHud();
+           
+               int32_t AddToIconList(int32_t nTextureNum, int32_t nNormPictureNum, int32_t nSelPictureNum,
+                                     int32_t nCooldownPictureNum, int32_t nCharacterIndex, const char *pcCommandName,
+          @@ -133,6 +134,7 @@
+               IPOINT m_LeftTopPoint;
+               IPOINT m_IconSize;
+               int32_t m_nIconSpace;
+          +    float m_fBottomHudScale = 1.f;
+           
+               int32_t m_NoteFontID;
+               uint32_t m_NoteFontColor;
+          --- a/src/libs/battle_interface/src/battle_command.cpp
+          +++ b/src/libs/battle_interface/src/battle_command.cpp
+          @@ -1,4 +1,7 @@
+           #include "battle_command.h"
+          +#include "bottom_hud_scale.h"
+          +
+          +#include <algorithm>
+           #include "bi_utils.h"
+           #include "core.h"
+           #include "image/img_render.h"
+          @@ -208,6 +211,7 @@
+           
+           void BICommandList::Init()
+           {
+          +    m_fBottomHudScale = 1.f;
+               Assert(m_pImgRender);
+               ATTRIBUTES *pAList, *pATextures;
+           
+          @@ -341,6 +345,46 @@
+                   }
+               }
+               m_nIconShowMaxQuantity = 5;
+          +}
+          +
+          +void BICommandList::ScaleBottomLeftHud()
+          +{
+          +    // Called after the land/sea command object has read its script attributes.
+          +    // The world-map command object deliberately keeps its original size.
+          +    if (m_fBottomHudScale != 1.f)
+          +        return;
+          +    m_fBottomHudScale = bottom_hud::scale;
+          +    const auto scalePoint = [](IPOINT &point) {
+          +        point.x = bottom_hud::Round(bottom_hud::X(static_cast<float>(point.x)));
+          +        point.y = bottom_hud::Round(bottom_hud::X(static_cast<float>(point.y)));
+          +    };
+          +
+          +    // The vertical top line is scaled by the owning portrait object.
+          +    // Do not transform Update()'s input: internal menu transitions reuse it.
+          +    m_LeftTopPoint.x = bottom_hud::Round(bottom_hud::X(static_cast<float>(m_LeftTopPoint.x)));
+          +    scalePoint(m_IconSize);
+          +    m_nIconSpace = bottom_hud::Round(bottom_hud::X(static_cast<float>(m_nIconSpace)));
+          +    scalePoint(m_NoteOffset);
+          +    m_NoteFontScale *= 1.25f;
+          +    scalePoint(m_pntActiveIconOffset);
+          +    scalePoint(m_pntActiveIconSize);
+          +    scalePoint(m_pntUpDownArrowSize);
+          +    scalePoint(m_pntUpArrowOffset);
+          +    scalePoint(m_pntDownArrowOffset);
+          +    scalePoint(m_pntLeftRightArrowSize);
+          +    scalePoint(m_pntLeftArrowOffset);
+          +    scalePoint(m_pntRightArrowOffset);
+          +
+          +    // Keep the command row on screen even at lower resolutions. Existing
+          +    // left/right navigation scrolls through any remaining commands.
+          +    const int32_t screenWidth = static_cast<int32_t>(m_pRS->GetScreenSize().x);
+          +    const int32_t stride = m_IconSize.x + m_nIconSpace;
+          +    if (screenWidth > 0 && stride > 0)
+          +    {
+          +        const int32_t available = screenWidth - m_LeftTopPoint.x - 8 + m_nIconSpace;
+          +        const int32_t fitting = std::max(1, available / stride);
+          +        m_nIconShowMaxQuantity = std::min(m_nIconShowMaxQuantity, fitting);
+          +    }
+           }
+           
+           int32_t BICommandList::AddToIconList(int32_t nTextureNum, int32_t nNormPictureNum, int32_t nSelPictureNum,
+          @@ -397,9 +441,9 @@
+                   return;
+           
+               UsedCommand::AdditiveIcon icon;
+          -    icon.fDelta = fDist;
+          -    icon.fpSize.x = fWidth;
+          -    icon.fpSize.y = fHeight;
+          +    icon.fDelta = fDist * m_fBottomHudScale;
+          +    icon.fpSize.x = fWidth * m_fBottomHudScale;
+          +    icon.fpSize.y = fHeight * m_fBottomHudScale;
+               icon.nPic = nPictureNum;
+               icon.nTex = nTextureNum;
+           
           STORM_PATCH
           git apply --check "$RUNNER_TEMP/cannon-sectors.patch"
           git apply "$RUNNER_TEMP/cannon-sectors.patch"
@@ -604,6 +829,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v11-Windows-x64
+          name: BNH-Schusssektoren-v12-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

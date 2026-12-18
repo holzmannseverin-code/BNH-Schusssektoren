@@ -32,11 +32,11 @@ jobs:
            #include "ai_balls.h"
            #include "ai_ship.h"
            #include "math_inlines.h"
-          +#include "sea_base.h"
+          +#include "cannon_sector_render.h"
            
            float AIShipCannonController::fMaxCannonDamageDistance = 1.0f;
            float AIShipCannonController::fMaxCannonDamageRadiusPoint = 1.0f;
-          @@ -560,6 +563,206 @@
+          @@ -560,6 +563,166 @@
            
                if (!debugDrawToggle)
                {
@@ -47,32 +47,8 @@ jobs:
           +            ship->isDead() || !AIHelper::pRS)
           +            return;
           +
-          +        struct SectorSettings
-          +        {
-          +            bool enabled;
-          +            uint32_t opacity;
-          +            float clearance;
-          +            float height;
-          +        };
-          +        static const SectorSettings settings = [] {
-          +            const auto ini = fio->OpenIniFile(core.EngineIniFileName());
-          +            if (!ini)
-          +                return SectorSettings{true, 85u, 3.0f, 1.0f};
-          +            const float clearance = ini->GetFloat("cannon_sectors", "clearance", 3.0f);
-          +            const float height = ini->GetFloat("cannon_sectors", "height", 1.0f);
-          +            return SectorSettings{
-          +                ini->GetInt("cannon_sectors", "enabled", 1) != 0,
-          +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 85), 0, 255)),
-          +                std::isfinite(clearance) ? std::clamp(clearance, 0.0f, 100.0f) : 3.0f,
-          +                std::isfinite(height) ? std::clamp(height, 0.1f, 10.0f) : 1.0f};
-          +        }();
+          +        const auto &settings = cannon_sector_render::GetSettings();
           +        if (!settings.enabled || settings.opacity == 0)
-          +            return;
-          +
-          +        // The ocean is drawn before the AI sea pass. Use its current wave
-          +        // heights to keep the overlay above the moving water.
-          +        auto *const sea = static_cast<SEA_BASE *>(core.GetEntityPointer(core.GetEntityId("sea")));
-          +        if (!sea)
           +            return;
           +
           +        auto *const character = ship->GetACharacter();
@@ -87,7 +63,7 @@ jobs:
           +        };
           +        std::vector<SectorVertex> verts;
           +        const CVECTOR shipPos = ship->GetPos();
-          +        const CVECTOR center(shipPos.x, 0.0f, shipPos.z);
+          +        const CVECTOR center(shipPos.x, settings.height, shipPos.z);
           +
           +        for (const auto &bort : aShipBorts)
           +        {
@@ -111,24 +87,31 @@ jobs:
           +                continue;
           +
           +            bool enemyInRange = false;
-          +            for (auto *enemy : AIShip::AIShips)
+          +            bool friendInRange = false;
+          +            for (auto *other : AIShip::AIShips)
           +            {
-          +                if (!enemy || enemy == ship || enemy->isDead() ||
-          +                    !enemy->GetACharacter() ||
-          +                    !Helper.isEnemy(character, enemy->GetACharacter()))
+          +                if (!other || other == ship || other->isDead() || !other->GetACharacter())
           +                    continue;
           +
-          +                // This is the engine's existing broadside range/angle test.
-          +                // Reload state deliberately does not affect the overlay.
-          +                if (isCanFireBort(bort, enemy->GetPos()))
+          +                // Both colours use the existing range/angle test. Neutral
+          +                // ships leave the sector white. Reload state is irrelevant.
+          +                if (!isCanFireBort(bort, other->GetPos()))
+          +                    continue;
+          +
+          +                if (Helper.isEnemy(character, other->GetACharacter()))
           +                {
           +                    enemyInRange = true;
           +                    break;
           +                }
+          +                if (Helper.isFriend(character, other->GetACharacter()))
+          +                    friendInRange = true;
           +            }
           +
+          +            // Enemy contacts always take priority over friendly contacts,
+          +            // regardless of the order in which the ships are encountered.
           +            const auto color = enemyInRange ? ARGB(settings.opacity, 255, 0, 0)
-          +                                            : ARGB(settings.opacity, 255, 255, 255);
+          +                             : friendInRange ? ARGB(settings.opacity, 0, 255, 0)
+          +                                             : ARGB(settings.opacity, 255, 255, 255);
           +
           +            // Clip the sector to a straight line clearance metres beyond this
           +            // battery's cannon locators, measured in its firing direction.
@@ -161,51 +144,32 @@ jobs:
           +            if (halfAngle <= 0.0f)
           +                continue;
           +            const float visibleWidth = 2.0f * halfAngle;
-          +            // Subdivide both along the arc and along the firing direction.
-          +            // Use a roughly five-metre grid with bounded work for long ranges.
-          +            const float meshStep = 5.0f;
-          +            const int segments = static_cast<int>(std::clamp(
-          +                ceilf(std::max(visibleWidth / (PId2 / 36.0f), distance * visibleWidth / meshStep)),
-          +                1.0f, 128.0f));
-          +            const int radialSegments = static_cast<int>(std::clamp(
-          +                ceilf((distance - cutDistance) / meshStep), 1.0f, 192.0f));
+          +            const int segments = std::max(1, static_cast<int>(ceilf(visibleWidth / (PId2 / 36.0f))));
           +            const float start = middleAngle - halfAngle;
           +            const auto point = [&](float angle, float radius) -> CVECTOR {
-          +                const float x = center.x + radius * sinf(angle);
-          +                const float z = center.z + radius * cosf(angle);
-          +                const float waveHeight = sea->WaveXZ(x, z);
-          +                return {x, (std::isfinite(waveHeight) ? waveHeight : 0.0f) + settings.height, z};
+          +                return {center.x + radius * sinf(angle), center.y, center.z + radius * cosf(angle)};
           +            };
           +            const auto innerRadius = [&](float angle) -> float {
           +                const float cosDelta = std::max(0.000001f, cosf(angle - middleAngle));
           +                return std::min(distance, cutDistance / cosDelta);
           +            };
           +            const uint32_t vertexColor = static_cast<uint32_t>(color);
-          +            // Sample each grid vertex only once, sharing adjacent cells.
-          +            std::vector<CVECTOR> previous(segments + 1), current(segments + 1);
-          +            for (int row = 0; row <= radialSegments; ++row)
+          +            for (int i = 0; i < segments; ++i)
           +            {
-          +                const float t = static_cast<float>(row) / radialSegments;
-          +                for (int i = 0; i <= segments; ++i)
-          +                {
-          +                    const float angle = start + visibleWidth * static_cast<float>(i) / segments;
-          +                    const float inner = innerRadius(angle);
-          +                    const float radius = row == radialSegments ? distance : inner + (distance - inner) * t;
-          +                    current[i] = point(angle, radius);
-          +                }
-          +                if (row > 0)
-          +                {
-          +                    for (int i = 0; i < segments; ++i)
-          +                    {
-          +                        verts.push_back({previous[i], vertexColor});
-          +                        verts.push_back({current[i], vertexColor});
-          +                        verts.push_back({current[i + 1], vertexColor});
-          +                        verts.push_back({previous[i], vertexColor});
-          +                        verts.push_back({current[i + 1], vertexColor});
-          +                        verts.push_back({previous[i + 1], vertexColor});
-          +                    }
-          +                }
-          +                previous.swap(current);
+          +                const float a = start + visibleWidth * static_cast<float>(i) / segments;
+          +                const float b = start + visibleWidth * static_cast<float>(i + 1) / segments;
+          +                const CVECTOR innerA = point(a, innerRadius(a));
+          +                const CVECTOR innerB = point(b, innerRadius(b));
+          +                const CVECTOR outerA = point(a, distance);
+          +                const CVECTOR outerB = point(b, distance);
+          +
+          +                // Two triangles per strip, no vertex at the ship centre.
+          +                verts.push_back({innerA, vertexColor});
+          +                verts.push_back({outerA, vertexColor});
+          +                verts.push_back({outerB, vertexColor});
+          +                verts.push_back({innerA, vertexColor});
+          +                verts.push_back({outerB, vertexColor});
+          +                verts.push_back({innerB, vertexColor});
           +            }
           +        }
           +
@@ -215,34 +179,198 @@ jobs:
           +            CMatrix oldWorld;
           +            rs->GetTransform(D3DTS_WORLD, oldWorld);
           +            rs->SetTransform(D3DTS_WORLD, CMatrix());
+          +            {
+          +                cannon_sector_render::ScopedStates states(rs);
+          +                // With a stencil buffer, the sea pass has marked exactly the
+          +                // visible water. Draw flat sectors only on those pixels, even
+          +                // in high waves, without painting opaque ships or islands.
+          +                const bool waterMask = settings.waterMask && cannon_sector_render::HasWaterStencil(rs);
+          +                states.Set(D3DRS_ZENABLE, D3DZB_TRUE);
+          +                states.Set(D3DRS_ZFUNC, waterMask ? D3DCMP_ALWAYS : D3DCMP_LESSEQUAL);
+          +                states.Set(D3DRS_ZWRITEENABLE, 0);
+          +                states.Set(D3DRS_CULLMODE, D3DCULL_NONE);
+          +                states.Set(D3DRS_FOGENABLE, 0);
+          +                if (waterMask)
+          +                    cannon_sector_render::TestWaterStencil(states);
           +
-          +            // SeaLocatorsShow is an existing unlit alpha-blended technique
-          +            // with ZWrite disabled. Explicitly enable depth testing so an
-          +            // opaque hull, sail or island in front occludes the sector.
-          +            // Restore every render state that we set outside the technique.
-          +            uint32_t oldZEnable = D3DZB_TRUE, oldZFunc = D3DCMP_LESSEQUAL;
-          +            uint32_t oldCull = D3DCULL_CCW, oldFog = 0;
-          +            rs->GetRenderState(D3DRS_ZENABLE, &oldZEnable);
-          +            rs->GetRenderState(D3DRS_ZFUNC, &oldZFunc);
-          +            rs->GetRenderState(D3DRS_CULLMODE, &oldCull);
-          +            rs->GetRenderState(D3DRS_FOGENABLE, &oldFog);
-          +            rs->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-          +            rs->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-          +            rs->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-          +            rs->SetRenderState(D3DRS_FOGENABLE, 0);
-          +            rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, D3DFVF_XYZ | D3DFVF_DIFFUSE,
-          +                                 static_cast<uint32_t>(verts.size() / 3), verts.data(),
-          +                                 sizeof(SectorVertex), "SeaLocatorsShow");
-          +            rs->SetRenderState(D3DRS_FOGENABLE, oldFog);
-          +            rs->SetRenderState(D3DRS_CULLMODE, oldCull);
-          +            rs->SetRenderState(D3DRS_ZFUNC, oldZFunc);
-          +            rs->SetRenderState(D3DRS_ZENABLE, oldZEnable);
+          +                rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, D3DFVF_XYZ | D3DFVF_DIFFUSE,
+          +                                     static_cast<uint32_t>(verts.size() / 3), verts.data(),
+          +                                     sizeof(SectorVertex), "SeaLocatorsShow");
+          +            }
           +            rs->SetTransform(D3DTS_WORLD, oldWorld);
           +        }
           +        // Keep the original developer-only display unchanged when requested.
                    return;
                }
            
+          --- a/src/libs/sea/src/sea.cpp
+          +++ b/src/libs/sea/src/sea.cpp
+          @@ -11,6 +11,7 @@
+           #include "sse.h"
+           #include "tga.h"
+           #include "file_service.h"
+          +#include "cannon_sector_render.h"
+           
+           #include <imgui.h>
+           
+          @@ -1556,8 +1557,12 @@
+                       rs->SetTextureStageState(3, D3DTSS_BUMPENVMAT01, F2DW(0.0f));
+                       rs->SetTextureStageState(3, D3DTSS_BUMPENVMAT11, F2DW(0.05f));
+           
+          -            rs->DrawIndexedPrimitiveNoVShader(D3DPT_TRIANGLELIST, iVSeaBuffer, sizeof(SeaVertex), iISeaBuffer, 0,
+          -                                              iVStart, 0, iTStart, "Sea3");
+          +            {
+          +                cannon_sector_render::ScopedStates waterStates(rs);
+          +                cannon_sector_render::MarkWaterStencil(waterStates, rs);
+          +                rs->DrawIndexedPrimitiveNoVShader(D3DPT_TRIANGLELIST, iVSeaBuffer, sizeof(SeaVertex), iISeaBuffer, 0,
+          +                                                  iVStart, 0, iTStart, "Sea3");
+          +            }
+                   }
+                   else
+                   {
+          @@ -1567,8 +1572,12 @@
+                       rs->SetTexture(0, (pVolumeTexture) ? static_cast<IDirect3DBaseTexture9 *>(pVolumeTexture)
+                                                          : static_cast<IDirect3DBaseTexture9 *>(pRenderTargetBumpMap));
+                       rs->SetTexture(3, pEnvMap);
+          -            rs->DrawIndexedPrimitiveNoVShader(D3DPT_TRIANGLELIST, iVSeaBuffer, sizeof(SeaVertex), iISeaBuffer, 0,
+          -                                              iVStart, 0, iTStart, "Sea2");
+          +            {
+          +                cannon_sector_render::ScopedStates waterStates(rs);
+          +                cannon_sector_render::MarkWaterStencil(waterStates, rs);
+          +                rs->DrawIndexedPrimitiveNoVShader(D3DPT_TRIANGLELIST, iVSeaBuffer, sizeof(SeaVertex), iISeaBuffer, 0,
+          +                                                  iVStart, 0, iTStart, "Sea2");
+          +            }
+           
+                       if (fFoamK > 0.0f && bFoamEnable && bIniFoamEnable)
+                       {
+          --- /dev/null
+          +++ b/src/libs/sea/include/cannon_sector_render.h
+          @@ -0,0 +1,125 @@
+          +#pragma once
+          +
+          +#include <algorithm>
+          +#include <array>
+          +#include <cmath>
+          +#include <cstddef>
+          +#include <cstdint>
+          +
+          +#include "core.h"
+          +#include "dx9render.h"
+          +#include "file_service.h"
+          +
+          +namespace cannon_sector_render
+          +{
+          +    struct Settings
+          +    {
+          +        bool enabled;
+          +        uint32_t opacity;
+          +        float clearance;
+          +        float height;
+          +        bool waterMask;
+          +    };
+          +
+          +    inline const Settings &GetSettings()
+          +    {
+          +        static const Settings settings = [] {
+          +            const auto ini = fio->OpenIniFile(core.EngineIniFileName());
+          +            if (!ini)
+          +                return Settings{true, 51u, 5.0f, 3.0f, true};
+          +            const float clearance = ini->GetFloat("cannon_sectors", "clearance", 5.0f);
+          +            const float height = ini->GetFloat("cannon_sectors", "height", 3.0f);
+          +            return Settings{
+          +                ini->GetInt("cannon_sectors", "enabled", 1) != 0,
+          +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 51), 0, 255)),
+          +                std::isfinite(clearance) ? std::clamp(clearance, 0.0f, 100.0f) : 5.0f,
+          +                std::isfinite(height) ? std::clamp(height, 0.0f, 10.0f) : 3.0f,
+          +                ini->GetInt("cannon_sectors", "water_mask", 1) != 0};
+          +        }();
+          +        return settings;
+          +    }
+          +
+          +    // The engine clears the D24S8 stencil to zero at the start of each frame.
+          +    // Other bit values remain untouched; only bit 7 is used for visible water.
+          +    constexpr uint32_t waterBit = 0x80u;
+          +
+          +    inline bool HasWaterStencil(VDX9RENDER *rs)
+          +    {
+          +        IDirect3DSurface9 *surface = nullptr;
+          +        rs->GetDepthStencilSurface(&surface);
+          +        if (!surface)
+          +            return false;
+          +        D3DSURFACE_DESC desc{};
+          +        const auto hr = surface->GetDesc(&desc);
+          +        surface->Release();
+          +        return SUCCEEDED(hr) && desc.Format == D3DFMT_D24S8;
+          +    }
+          +
+          +    // Save and restore only the explicitly changed render states.
+          +    class ScopedStates
+          +    {
+          +      public:
+          +        explicit ScopedStates(VDX9RENDER *rs) : rs_(rs) {}
+          +        ScopedStates(const ScopedStates &) = delete;
+          +        ScopedStates &operator=(const ScopedStates &) = delete;
+          +
+          +        void Set(uint32_t state, uint32_t value)
+          +        {
+          +            if (count_ >= saved_.size())
+          +                return;
+          +            uint32_t oldValue{};
+          +            if (rs_->GetRenderState(state, &oldValue) != 0)
+          +                return;
+          +            saved_[count_++] = {state, oldValue};
+          +            rs_->SetRenderState(state, value);
+          +        }
+          +
+          +        ~ScopedStates()
+          +        {
+          +            while (count_ > 0)
+          +            {
+          +                const auto &entry = saved_[--count_];
+          +                rs_->SetRenderState(entry.state, entry.value);
+          +            }
+          +        }
+          +
+          +      private:
+          +        struct Entry { uint32_t state; uint32_t value; };
+          +        VDX9RENDER *rs_;
+          +        std::array<Entry, 16> saved_{};
+          +        std::size_t count_ = 0;
+          +    };
+          +
+          +    inline void MarkWaterStencil(ScopedStates &states, VDX9RENDER *rs)
+          +    {
+          +        const auto &settings = GetSettings();
+          +        if (!settings.enabled || settings.opacity == 0 || !settings.waterMask || !HasWaterStencil(rs))
+          +            return;
+          +
+          +        // Only water fragments which pass the existing depth test get the bit.
+          +        states.Set(D3DRS_ZENABLE, D3DZB_TRUE);
+          +        states.Set(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+          +        states.Set(D3DRS_TWOSIDEDSTENCILMODE, 0);
+          +        states.Set(D3DRS_STENCILENABLE, 1);
+          +        states.Set(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+          +        states.Set(D3DRS_STENCILREF, waterBit);
+          +        states.Set(D3DRS_STENCILMASK, waterBit);
+          +        states.Set(D3DRS_STENCILWRITEMASK, waterBit);
+          +        states.Set(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+          +        states.Set(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+          +        states.Set(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+          +    }
+          +
+          +    inline void TestWaterStencil(ScopedStates &states)
+          +    {
+          +        states.Set(D3DRS_TWOSIDEDSTENCILMODE, 0);
+          +        states.Set(D3DRS_STENCILENABLE, 1);
+          +        states.Set(D3DRS_STENCILFUNC, D3DCMP_EQUAL);
+          +        states.Set(D3DRS_STENCILREF, waterBit);
+          +        states.Set(D3DRS_STENCILMASK, waterBit);
+          +        states.Set(D3DRS_STENCILWRITEMASK, 0);
+          +        states.Set(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+          +        states.Set(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+          +        states.Set(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+          +    }
+          +}
           STORM_PATCH
           git apply --check "$RUNNER_TEMP/cannon-sectors.patch"
           git apply "$RUNNER_TEMP/cannon-sectors.patch"
@@ -279,6 +407,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v3-Windows-x64
+          name: BNH-Schusssektoren-v5-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

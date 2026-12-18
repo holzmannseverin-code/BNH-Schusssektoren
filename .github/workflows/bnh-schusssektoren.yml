@@ -385,6 +385,129 @@ jobs:
           +        states.Set(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
           +    }
           +}
+          --- a/src/libs/battle_interface/src/sea/battle_ship_sign.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_ship_sign.cpp
+          @@ -1,4 +1,8 @@
+           #include "battle_ship_sign.h"
+          +
+          +#include <algorithm>
+          +#include <array>
+          +#include <cmath>
+           
+           #include "core.h"
+           
+          @@ -60,6 +64,13 @@
+           
+               FillVertexBuffer();
+           
+          +    // The main ship is always the first portrait when present.
+          +    // Use its actual HUD position and size, not a hard-coded screen resolution.
+          +    const auto *const mainShip = g_ShipList.GetMainCharacterShip();
+          +    const bool showMainBars = m_nShipQuantity > 0 && mainShip && mainShip->pAttr &&
+          +                              m_Ship[0].nCharacterIndex == mainShip->characterIndex &&
+          +                              m_pntShipIconSize.x >= 16.f && m_pntShipIconSize.y >= 16.f;
+          +
+               if (m_nVBufID != -1 && m_nIBufID != -1)
+               {
+                   int32_t nStartV = 0;
+          @@ -83,12 +94,16 @@
+                   }
+                   nStartV += m_nBackSquareQ * 4;
+           
+          -        // ship state (hp & sp)
+          -        if (m_nShipStateSquareQ > 0)
+          +        // Keep the original vertical side bars for companion ships only.
+          +        // The vertex/index buffers retain their original layout.
+          +        const int32_t skipStateSquares = showMainBars ? 2 : 0;
+          +        const int32_t visibleStateSquares = m_nShipStateSquareQ - skipStateSquares;
+          +        if (visibleStateSquares > 0)
+                   {
+                       m_pRS->TextureSet(0, m_nShipStateTextureID);
+          -            m_pRS->DrawBuffer(m_nVBufID, sizeof(BI_COLOR_VERTEX), m_nIBufID, nStartV, m_nShipStateSquareQ * 4, nStartI,
+          -                              m_nShipStateSquareQ * 2, "battle_colorRectangle");
+          +            m_pRS->DrawBuffer(m_nVBufID, sizeof(BI_COLOR_VERTEX), m_nIBufID,
+          +                              nStartV + skipStateSquares * 4, visibleStateSquares * 4, nStartI,
+          +                              visibleStateSquares * 2, "battle_colorRectangle");
+                   }
+                   nStartV += m_nShipStateSquareQ * 4;
+           
+          @@ -100,6 +115,76 @@
+                                         m_nShipClassSquareQ * 2, "battle_alphacutcolor");
+                   }
+                   nStartV += m_nShipClassSquareQ * 4;
+          +    }
+          +
+          +    if (showMainBars)
+          +    {
+          +        // Use the same current stats as the sea interface, including per-ship
+          +        // BNH stat overrides (e.g. maximum crew or upgraded hull).
+          +        const auto *const attr = mainShip->pAttr;
+          +        const auto *const stats = attr->GetAttributeClass("stats");
+          +        const auto *const crew = attr->GetAttributeClass("crew");
+          +        const auto maxValue = [stats](const char *name, float fallback) {
+          +            return stats ? stats->GetAttributeAsFloat(name, fallback) : fallback;
+          +        };
+          +        const auto fraction = [](float current, float maximum) {
+          +            if (!std::isfinite(current) || !std::isfinite(maximum) || maximum <= 0.f)
+          +                return 0.f;
+          +            return std::clamp(current / maximum, 0.f, 1.f);
+          +        };
+          +        const float values[] = {
+          +            fraction(attr->GetAttributeAsFloat("HP", 0.f), maxValue("HP", static_cast<float>(mainShip->maxHP))),
+          +            fraction(attr->GetAttributeAsFloat("SP", 0.f), maxValue("SP", static_cast<float>(mainShip->maxSP))),
+          +            fraction(crew ? crew->GetAttributeAsFloat("quantity", 0.f) : 0.f,
+          +                     maxValue("MaxCrew", static_cast<float>(mainShip->maxCrew)))};
+          +        const uint32_t colors[] = {
+          +            ARGB(255, 220, 75, 58),   // hull: red
+          +            ARGB(255, 84, 157, 241),  // sails: blue
+          +            ARGB(255, 109, 191, 95)  // crew: green
+          +        };
+          +
+          +        // Three slim, stacked bars, directly above the player's portrait.
+          +        // All dimensions scale with the portrait height.
+          +        const auto iconCenter = m_Ship[0].pntPos + m_pntShipOffset;
+          +        const float width = m_pntShipIconSize.x;
+          +        const float scale = m_pntShipIconSize.y / 64.f;
+          +        const float height = 7.f * scale;
+          +        const float gap = 2.f * scale;
+          +        const float edge = 1.f * scale;
+          +        const float left = iconCenter.x - width * 0.5f;
+          +        const float right = left + width;
+          +        const float bottom = iconCenter.y - m_pntShipIconSize.y * 0.5f - 4.f * scale;
+          +        const float firstTop = bottom - 3.f * height - 2.f * gap;
+          +
+          +        // A maximum of 3 rectangles per bar, 6 vertices per rectangle.
+          +        std::array<BI_COLORONLY_VERTEX, 54> vertices{};
+          +        size_t count = 0;
+          +        const auto rect = [&](float x1, float y1, float x2, float y2, uint32_t color) {
+          +            if (x2 <= x1 || y2 <= y1)
+          +                return;
+          +            const BI_COLORONLY_VERTEX tl{CVECTOR(x1, y1, 1.f), 0.5f, color};
+          +            const BI_COLORONLY_VERTEX bl{CVECTOR(x1, y2, 1.f), 0.5f, color};
+          +            const BI_COLORONLY_VERTEX tr{CVECTOR(x2, y1, 1.f), 0.5f, color};
+          +            const BI_COLORONLY_VERTEX br{CVECTOR(x2, y2, 1.f), 0.5f, color};
+          +            vertices[count++] = tl;
+          +            vertices[count++] = bl;
+          +            vertices[count++] = tr;
+          +            vertices[count++] = tr;
+          +            vertices[count++] = bl;
+          +            vertices[count++] = br;
+          +        };
+          +        for (int i = 0; i < 3; ++i)
+          +        {
+          +            const float top = firstTop + i * (height + gap);
+          +            rect(left, top, right, top + height, ARGB(230, 115, 111, 98));
+          +            rect(left + edge, top + edge, right - edge, top + height - edge, ARGB(230, 18, 19, 23));
+          +            rect(left + edge, top + edge, left + edge + (width - 2.f * edge) * values[i],
+          +                 top + height - edge, colors[i]);
+          +        }
+          +        if (count > 0)
+          +            m_pRS->DrawPrimitiveUP(D3DPT_TRIANGLELIST, BI_COLORONLY_VERTEX_FORMAT,
+          +                                   static_cast<uint32_t>(count / 3), vertices.data(), sizeof(BI_COLORONLY_VERTEX),
+          +                                   "battle_only_color");
+               }
+           
+               for (int32_t n = 0; n < m_nShipQuantity; n++)
           STORM_PATCH
           git apply --check "$RUNNER_TEMP/cannon-sectors.patch"
           git apply "$RUNNER_TEMP/cannon-sectors.patch"
@@ -421,6 +544,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v9-Windows-x64
+          name: BNH-Schusssektoren-v10-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

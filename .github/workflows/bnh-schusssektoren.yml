@@ -274,14 +274,14 @@ jobs:
           +        static const Settings settings = [] {
           +            const auto ini = fio->OpenIniFile(core.EngineIniFileName());
           +            if (!ini)
-          +                return Settings{true, 51u, 5.0f, 3.0f, true};
+          +                return Settings{true, 13u, 5.0f, 4.5f, true};
           +            const float clearance = ini->GetFloat("cannon_sectors", "clearance", 5.0f);
-          +            const float height = ini->GetFloat("cannon_sectors", "height", 3.0f);
+          +            const float height = ini->GetFloat("cannon_sectors", "height", 4.5f);
           +            return Settings{
           +                ini->GetInt("cannon_sectors", "enabled", 1) != 0,
-          +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 51), 0, 255)),
+          +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 13), 0, 255)),
           +                std::isfinite(clearance) ? std::clamp(clearance, 0.0f, 100.0f) : 5.0f,
-          +                std::isfinite(height) ? std::clamp(height, 0.0f, 10.0f) : 3.0f,
+          +                std::isfinite(height) ? std::clamp(height, 0.0f, 10.0f) : 4.5f,
           +                ini->GetInt("cannon_sectors", "water_mask", 1) != 0};
           +        }();
           +        return settings;
@@ -407,6 +407,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v5-Windows-x64
+          name: BNH-Schusssektoren-v6-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

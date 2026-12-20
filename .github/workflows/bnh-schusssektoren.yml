@@ -36,7 +36,7 @@ jobs:
            
            float AIShipCannonController::fMaxCannonDamageDistance = 1.0f;
            float AIShipCannonController::fMaxCannonDamageRadiusPoint = 1.0f;
-          @@ -560,6 +563,171 @@
+          @@ -560,6 +563,181 @@
            
                if (!debugDrawToggle)
                {
@@ -63,7 +63,6 @@ jobs:
           +        };
           +        std::vector<SectorVertex> verts;
           +        const CVECTOR shipPos = ship->GetPos();
-          +        const CVECTOR center(shipPos.x, settings.height, shipPos.z);
           +
           +        for (const auto &bort : aShipBorts)
           +        {
@@ -119,20 +118,31 @@ jobs:
           +            const float dirX = sinf(middleAngle);
           +            const float dirZ = cosf(middleAngle);
           +            float frontOfBattery = 0.0f;
-          +            bool validCannonPosition = false;
+          +            // The cannon locators are transformed by the actual ship matrix
+          +            // each frame (including heave, pitch and roll). Average their world
+          +            // heights per battery so each sector stays a horizontal plane,
+          +            // follows the model, and does not ripple with individual waves.
+          +            double cannonHeightSum = 0.0;
+          +            std::size_t validCannonCount = 0;
           +            for (const auto &cannon : bort.aCannons)
           +            {
           +                const CVECTOR cannonPos = cannon.GetPos();
-          +                const float projected = (cannonPos.x - center.x) * dirX +
-          +                                        (cannonPos.z - center.z) * dirZ;
-          +                if (std::isfinite(projected))
+          +                const float projected = (cannonPos.x - shipPos.x) * dirX +
+          +                                        (cannonPos.z - shipPos.z) * dirZ;
+          +                if (std::isfinite(projected) && std::isfinite(cannonPos.y))
           +                {
           +                    frontOfBattery = std::max(frontOfBattery, projected);
-          +                    validCannonPosition = true;
+          +                    cannonHeightSum += static_cast<double>(cannonPos.y);
+          +                    ++validCannonCount;
           +                }
           +            }
-          +            if (!validCannonPosition)
+          +            if (validCannonCount == 0)
           +                continue;
+          +            const float sectorHeight = static_cast<float>(
+          +                cannonHeightSum / static_cast<double>(validCannonCount)) + settings.heightOffset;
+          +            if (!std::isfinite(sectorHeight))
+          +                continue;
+          +            const CVECTOR center(shipPos.x, sectorHeight, shipPos.z);
           +            // The forward battery is "cannonf"; the rear battery is "cannonb".
           +            // Only the visual inner edge changes, never the firing range.
           +            const float clearance = storm::iEquals(bort.sName, "cannonf") ? settings.bowClearance
@@ -250,7 +260,7 @@ jobs:
                        {
           --- /dev/null
           +++ b/src/libs/sea/include/cannon_sector_render.h
-          @@ -0,0 +1,134 @@
+          @@ -0,0 +1,136 @@
           +#pragma once
           +
           +#include <algorithm>
@@ -272,7 +282,7 @@ jobs:
           +        float clearance;
           +        float bowClearance;
           +        float sternClearance;
-          +        float height;
+          +        float heightOffset;
           +        bool waterMask;
           +    };
           +
@@ -281,21 +291,23 @@ jobs:
           +        static const Settings settings = [] {
           +            const auto ini = fio->OpenIniFile(core.EngineIniFileName());
           +            if (!ini)
-          +                return Settings{true, 6u, 5.0f, 7.0f, 4.0f, 4.5f, true};
+          +                return Settings{true, 6u, 5.0f, 7.0f, 4.0f, 0.0f, true};
           +            const float clearanceValue = ini->GetFloat("cannon_sectors", "clearance", 5.0f);
           +            const float clearance = std::isfinite(clearanceValue) ? std::clamp(clearanceValue, 0.0f, 100.0f) : 5.0f;
           +            const float bowDefault = std::clamp(clearance + 2.0f, 0.0f, 100.0f);
           +            const float sternDefault = std::clamp(clearance - 1.0f, 0.0f, 100.0f);
           +            const float bow = ini->GetFloat("cannon_sectors", "bow_clearance", bowDefault);
           +            const float stern = ini->GetFloat("cannon_sectors", "stern_clearance", sternDefault);
-          +            const float height = ini->GetFloat("cannon_sectors", "height", 4.5f);
+          +            // Legacy fixed world height is intentionally no longer used.
+          +            // Optional adjustment is relative to each battery's cannon height.
+          +            const float heightOffset = ini->GetFloat("cannon_sectors", "height_offset", 0.0f);
           +            return Settings{
           +                ini->GetInt("cannon_sectors", "enabled", 1) != 0,
           +                static_cast<uint32_t>(std::clamp(ini->GetInt("cannon_sectors", "opacity", 6), 0, 255)),
           +                clearance,
           +                std::isfinite(bow) ? std::clamp(bow, 0.0f, 100.0f) : bowDefault,
           +                std::isfinite(stern) ? std::clamp(stern, 0.0f, 100.0f) : sternDefault,
-          +                std::isfinite(height) ? std::clamp(height, 0.0f, 10.0f) : 4.5f,
+          +                std::isfinite(heightOffset) ? std::clamp(heightOffset, -10.0f, 10.0f) : 0.0f,
           +                ini->GetInt("cannon_sectors", "water_mask", 1) != 0};
           +        }();
           +        return settings;
@@ -829,6 +841,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v12-Windows-x64
+          name: BNH-Schusssektoren-v13-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

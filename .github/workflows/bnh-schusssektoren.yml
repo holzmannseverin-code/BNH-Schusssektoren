@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V15 - Stabilitaetsfix
+name: BNH Schusssektoren V16 - Bewegungssteuerung
 
 on:
   workflow_dispatch:
@@ -1467,6 +1467,510 @@ jobs:
           git apply --check "$RUNNER_TEMP/stability-v15.patch"
           git apply "$RUNNER_TEMP/stability-v15.patch"
 
+      - name: Seitwaertsgehen und Rueckwaertsschritte integrieren
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/movement-v16.patch" <<'STORM_MOVEMENT_PATCH'
+          --- a/src/libs/animation/src/action_info.h
+          +++ b/src/libs/animation/src/action_info.h
+          @@ -29,6 +29,7 @@
+           class ActionInfo final
+           {
+               friend ActionPlayerImp;
+          +    friend class AnimationInfo;
+           
+               struct Event
+               {
+          --- a/src/libs/animation/src/animation_info.h
+          +++ b/src/libs/animation/src/animation_info.h
+          @@ -30,6 +30,8 @@
+               void CreateBones(int32_t numbones);
+               // Create action
+               ActionInfo *AddAction(const char *anctionName, int32_t startframe, int32_t endframe);
+          +    // Create a separate looping locomotion action without changing the original dodge.
+          +    void AddSideWalkAlias(const char *alias, const char *native, const char *alternate, const char *fallback);
+               // Set execution speed
+               void SetFPS(float _fps);
+           
+          --- a/src/libs/animation/src/animation_info.cpp
+          +++ b/src/libs/animation/src/animation_info.cpp
+          @@ -56,6 +56,54 @@
+               return &actions.emplace_back(anctionName, startframe, endframe);
+           }
+           
+          +// Add a player-only locomotion alias at load time, before any player holds action pointers.
+          +void AnimationInfo::AddSideWalkAlias(const char *alias, const char *native, const char *alternate,
+          +                                     const char *fallback)
+          +{
+          +    if (FindAction(alias))
+          +        return;
+          +    auto *source = FindAction(native);
+          +    if (!source && alternate)
+          +        source = FindAction(alternate);
+          +    const bool nativeStep = source != nullptr;
+          +    if (!source)
+          +        source = FindAction(fallback);
+          +    if (!source || source->startFrame < 0 || source->endFrame >= numFrames ||
+          +        source->endFrame <= source->startFrame)
+          +        return;
+          +
+          +    // Save the data first: AddAction can reallocate the action vector.
+          +    const int32_t start = source->startFrame;
+          +    const int32_t end = source->endFrame;
+          +    const float rate = source->kRate * (nativeStep ? 0.65f : 0.70f);
+          +    const auto type = source->type;
+          +    struct Step
+          +    {
+          +        const char *name;
+          +        float frame;
+          +        ExtAnimationEventType event;
+          +    };
+          +    Step steps[ANI_MAX_EVENTS]{};
+          +    int32_t count = 0;
+          +    for (int32_t i = 0; i < source->numEvents && i < ANI_MAX_EVENTS; ++i)
+          +    {
+          +        const auto &ev = source->event[i];
+          +        const char *name = storm::iEquals(ev.name, "LStep") ? "LStep" :
+          +                           storm::iEquals(ev.name, "RStep") ? "RStep" : nullptr;
+          +        if (name)
+          +            steps[count++] = {name, start + ev.time * (end - start), ev.event};
+          +    }
+          +
+          +    auto *action = AddAction(alias, start, end);
+          +    if (!action)
+          +        return;
+          +    action->SetRate(rate > 0.0f ? rate : 0.65f);
+          +    action->SetAnimationType(type);
+          +    action->SetLoop(true);
+          +    for (int32_t i = 0; i < count; ++i)
+          +        action->AddEvent(steps[i].name, steps[i].frame, steps[i].event);
+          +}
+          +
+           // --------------------------------------------------------------------------------------------
+           // Working with animation
+           // --------------------------------------------------------------------------------------------
+          --- a/src/libs/animation/src/animation_service_imp.cpp
+          +++ b/src/libs/animation/src/animation_service_imp.cpp
+          @@ -403,6 +403,14 @@
+                   // User data
+                   LoadUserData(ani.get(), path, aci->GetUserData(), animationName);
+               }
+          +    // BNH: use the installed model's own clips. Older models have no side-step
+          +    // clip, so give them an animated walking fallback rather than a frozen pose.
+          +    // These private aliases are only selected by the player's new movement code.
+          +    info->AddSideWalkAlias("bnh_walk_side_left", "straif_left", "strafe_left", "walk");
+          +    info->AddSideWalkAlias("bnh_walk_side_right", "straif_right", "strafe_right", "walk");
+          +    info->AddSideWalkAlias("bnh_fight_side_left", "straif_weapon_left", "strafe_weapon_left", "fight walk");
+          +    info->AddSideWalkAlias("bnh_fight_side_right", "straif_weapon_right", "strafe_weapon_right", "fight walk");
+          +
+               // Looking for a free pointer
+               int32_t i;
+               for (i = 0; i < ainfo.size(); i++)
+          --- a/src/libs/location/src/character.h
+          +++ b/src/libs/location/src/character.h
+          @@ -461,6 +461,9 @@
+               // Current and previous positions
+               CVECTOR curPos, oldPos, colMove, grsPos, impulse;
+               float strafeMove;
+          +    bool playerSideWalkAvailable[2][2]{};
+          +    bool playerWalkControlsActive = false;
+          +    bool CanPlayerSideWalk();
+               float seaY;
+           
+               int32_t currentNode; // Current node
+          @@ -801,7 +804,8 @@
+           // Are we moving
+           inline bool Character::IsMove() const
+           {
+          -    return isMove;
+          +    // Character collisions must treat a pure side step as movement as well.
+          +    return isMove || (playerWalkControlsActive && (strafeVel < -0.1f || strafeVel > 0.1f));
+           }
+           
+           // Block selection of idle animation
+          --- a/src/libs/location/src/character.cpp
+          +++ b/src/libs/location/src/character.cpp
+          @@ -9,6 +9,7 @@
+           //============================================================================================
+           
+           #include <shared/events.h>
+          +#include <algorithm>
+           
+           #include "character.h"
+           #include "characters_groups.h"
+          @@ -2002,6 +2003,21 @@
+                   fgtCurType = fgt_none;
+           }
+           
+          +namespace
+          +{
+          +constexpr const char *bnhSideWalkNames[2][2] = {
+          +    {"bnh_walk_side_left", "bnh_walk_side_right"},
+          +    {"bnh_fight_side_left", "bnh_fight_side_right"},
+          +};
+          +}
+          +
+          +bool Character::CanPlayerSideWalk()
+          +{
+          +    return IsPlayer() && playerWalkControlsActive && !IsDead() && !isDialog && !lockMove && !isSwim &&
+          +           !isJump && !priorityAction.name && !isNFHit &&
+          +           (!isFight || (fgtCurType == fgt_none && fgtSetType == fgt_none));
+          +}
+          +
+           // Move the character to the desired position
+           void Character::Move(float dltTime)
+           {
+          @@ -2054,6 +2070,8 @@
+               }
+               // Current position
+               oldPos = curPos;
+          +    if (playerWalkControlsActive && isJump)
+          +        strafeVel = 0.0f;
+               if (!isJump)
+               {
+                   // Travel speed
+          @@ -2064,88 +2082,129 @@
+                       turnspd = bturn.Get();
+                   // Moving
+                   const float spd = dltTime * speed * k;
+          -        CVECTOR moveVec(sinf(ay) * spd, 0.0f, cosf(ay) * spd);
+          -        curPos += moveVec;
+          -        if (spd < 0.0f)
+          -            moveVec = -moveVec;
+          -        curPos += CVECTOR(moveVec.z, 0.0f, -moveVec.x) * (strafeMove * 0.8f);
+          -        curPos += impulse * dltTime;
+          -        const float kStrafe = dltTime * 8.0f;
+          -        bool noStrafe = true;
+          -        bool noStrafeMove = true;
+          -        if (fabsf(speed) > 0.1f)
+          -        {
+          -            float sm = strafeMove;
+          -            if (speed < 0.0f)
+          -            {
+          -                sm = -sm;
+          -            }
+          -            if (sm > 0.1f)
+          -            {
+          -                noStrafe = false;
+          -                strafeAngle += kStrafe;
+          -                if (strafeAngle > 1.0f)
+          -                    strafeAngle = 1.0f;
+          -            }
+          -            else if (sm < -0.1f)
+          -            {
+          -                noStrafe = false;
+          -                strafeAngle -= kStrafe;
+          -                if (strafeAngle < -1.0f)
+          -                    strafeAngle = -1.0f;
+          -            }
+          +        if (playerWalkControlsActive)
+          +        {
+          +            // A/D uses ordinary ground locomotion (the existing patch/collision
+          +            // update below still applies), never a combat impulse or teleport.
+          +            strafeAngle = 0.0f;
+          +            const bool step = CanPlayerSideWalk() && fabsf(strafeMove) > 0.1f &&
+          +                              playerSideWalkAvailable[isFight ? 1 : 0][strafeMove > 0.0f ? 1 : 0];
+          +            float forward = spd;
+          +            float lateral = 0.0f;
+          +            strafeVel = 0.0f;
+          +            if (step)
+          +            {
+          +                lateral = strafeMove * dltTime * 0.9f;
+          +                if (!isMove)
+          +                {
+          +                    forward = 0.0f; // do not carry the previous run into a pure side step
+          +                    strafeVel = strafeMove;
+          +                }
+          +                else
+          +                {
+          +                    // Diagonal keys remain supported, but cap the combined
+          +                    // displacement at the current model's walking speed.
+          +                    const float walkSpeed = fabsf(isFight ? (isBack ? fightbackwalk.speed : fightwalk.speed)
+          +                                                         : (isBack ? backwalk.speed : walk.speed));
+          +                    const float limit = dltTime * (walkSpeed > 0.0f ? walkSpeed : 0.9f);
+          +                    const float length = sqrtf(forward * forward + lateral * lateral);
+          +                    if (length > limit && length > 0.0f)
+          +                    {
+          +                        const float scale = limit / length;
+          +                        forward *= scale;
+          +                        lateral *= scale;
+          +                    }
+          +                }
+          +            }
+          +            curPos += CVECTOR(sinf(ay) * forward + cosf(ay) * lateral, 0.0f,
+          +                              cosf(ay) * forward - sinf(ay) * lateral);
+          +            curPos += impulse * dltTime;
+                   }
+                   else
+                   {
+          -            if (!IsFight())
+          -            {
+          -                if (strafeMove > 0.1f)
+          -                {
+          -                    noStrafeMove = false;
+          +            CVECTOR moveVec(sinf(ay) * spd, 0.0f, cosf(ay) * spd);
+          +            curPos += moveVec;
+          +            if (spd < 0.0f)
+          +                moveVec = -moveVec;
+          +            curPos += CVECTOR(moveVec.z, 0.0f, -moveVec.x) * (strafeMove * 0.8f);
+          +            curPos += impulse * dltTime;
+          +            const float kStrafe = dltTime * 8.0f;
+          +            bool noStrafe = true;
+          +            bool noStrafeMove = true;
+          +            if (fabsf(speed) > 0.1f)
+          +            {
+          +                float sm = strafeMove;
+          +                if (speed < 0.0f)
+          +                {
+          +                    sm = -sm;
+          +                }
+          +                if (sm > 0.1f)
+          +                {
+          +                    noStrafe = false;
+          +                    strafeAngle += kStrafe;
+          +                    if (strafeAngle > 1.0f)
+          +                        strafeAngle = 1.0f;
+          +                }
+          +                else if (sm < -0.1f)
+          +                {
+          +                    noStrafe = false;
+          +                    strafeAngle -= kStrafe;
+          +                    if (strafeAngle < -1.0f)
+          +                        strafeAngle = -1.0f;
+          +                }
+          +            }
+          +            else
+          +            {
+          +                if (!IsFight())
+          +                {
+          +                    if (strafeMove > 0.1f)
+          +                    {
+          +                        noStrafeMove = false;
+          +                        strafeVel += kStrafe;
+          +                        if (strafeVel > 1.0f)
+          +                            strafeVel = 1.0f;
+          +                    }
+          +                    else if (strafeMove < -0.1f)
+          +                    {
+          +                        noStrafeMove = false;
+          +                        strafeVel -= kStrafe;
+          +                        if (strafeVel < -1.0f)
+          +                            strafeVel = -1.0f;
+          +                    }
+          +                }
+          +            }
+          +            if (noStrafe)
+          +            {
+          +                if (strafeAngle >= 0.0f)
+          +                {
+          +                    strafeAngle -= kStrafe;
+          +                    if (strafeAngle < 0.0f)
+          +                        strafeAngle = 0.0f;
+          +                }
+          +                else
+          +                {
+          +                    strafeAngle += kStrafe;
+          +                    if (strafeAngle > 0.0f)
+          +                        strafeAngle = 0.0f;
+          +                }
+          +            }
+          +            if (noStrafeMove)
+          +            {
+          +                if (strafeVel >= 0.0f)
+          +                {
+          +                    strafeVel -= kStrafe;
+          +                    if (strafeVel < 0.0f)
+          +                        strafeVel = 0.0f;
+          +                }
+          +                else
+          +                {
+                               strafeVel += kStrafe;
+          -                    if (strafeVel > 1.0f)
+          -                        strafeVel = 1.0f;
+          -                }
+          -                else if (strafeMove < -0.1f)
+          -                {
+          -                    noStrafeMove = false;
+          -                    strafeVel -= kStrafe;
+          -                    if (strafeVel < -1.0f)
+          -                        strafeVel = -1.0f;
+          -                }
+          -            }
+          -        }
+          -        if (noStrafe)
+          -        {
+          -            if (strafeAngle >= 0.0f)
+          -            {
+          -                strafeAngle -= kStrafe;
+          -                if (strafeAngle < 0.0f)
+          -                    strafeAngle = 0.0f;
+          -            }
+          -            else
+          -            {
+          -                strafeAngle += kStrafe;
+          -                if (strafeAngle > 0.0f)
+          -                    strafeAngle = 0.0f;
+          -            }
+          -        }
+          -        if (noStrafeMove)
+          -        {
+          -            if (strafeVel >= 0.0f)
+          -            {
+          -                strafeVel -= kStrafe;
+          -                if (strafeVel < 0.0f)
+          -                    strafeVel = 0.0f;
+          -            }
+          -            else
+          -            {
+          -                strafeVel += kStrafe;
+          -                if (strafeVel > 0.0f)
+          -                    strafeVel = 0.0f;
+          -            }
+          -        }
+          -        curPos += CVECTOR(cosf(ay), 0.0f, -sinf(ay)) * (strafeVel * dltTime * 0.9f);
+          +                    if (strafeVel > 0.0f)
+          +                        strafeVel = 0.0f;
+          +                }
+          +            }
+          +            curPos += CVECTOR(cosf(ay), 0.0f, -sinf(ay)) * (strafeVel * dltTime * 0.9f);
+          +        }
+                   // Rotation
+                   if (turnDir > 0.0f)
+                   {
+          @@ -3768,6 +3827,15 @@
+               Animation *a = m->GetAnimation();
+               if (!a)
+                   return;
+          +    // Probe the model once, using the same unused action player as the
+          +    // existing action-data readers. Missing actions never disrupt player 0.
+          +    if (IsPlayer())
+          +    {
+          +        for (int mode = 0; mode < 2; ++mode)
+          +            for (int side = 0; side < 2; ++side)
+          +                playerSideWalkAvailable[mode][side] = a->Player(2).SetAction(bnhSideWalkNames[mode][side]);
+          +        a->Player(2).SetAction(nullptr);
+          +    }
+               // Move actions
+               turnSpeed = 2.0f;
+               const char *s = a->GetData("Turn speed");
+          @@ -4067,6 +4135,23 @@
+               else
+               {
+                   isSetPriorityAction = false;
+          +        if (CanPlayerSideWalk() && !isMove && fabsf(strafeVel) > 0.1f)
+          +        {
+          +            const int mode = isFight ? 1 : 0;
+          +            const int side = strafeVel > 0.0f ? 1 : 0;
+          +            if (playerSideWalkAvailable[mode][side])
+          +            {
+          +                if (isFight)
+          +                    core.Send_Message(blade, "ll", MSG_BLADE_TRACE_OFF, 0);
+          +                curIdleIndex = -1;
+          +                curMove = nullptr;
+          +                if (SetAction(bnhSideWalkNames[mode][side], 0.2f, 0.0f, turnSpeed))
+          +                    return;
+          +                // Do not repeatedly attempt an unavailable action.
+          +                playerSideWalkAvailable[mode][side] = false;
+          +                strafeVel = 0.0f;
+          +            }
+          +        }
+                   if (!isFight)
+                   {
+                       if (isNFHit)
+          @@ -4260,7 +4345,7 @@
+                           // Default standing animation
+                           if (!curMove)
+                           {
+          -                    if (fabsf(strafeVel) < 0.1f)
+          +                    if (playerWalkControlsActive || fabsf(strafeVel) < 0.1f)
+                               {
+                                   // Standing
+                                   an = FindIdleAnimation(ts);
+          --- a/src/libs/location/src/player.cpp
+          +++ b/src/libs/location/src/player.cpp
+          @@ -60,6 +60,7 @@
+           // Move the character to the desired position
+           void Player::Move(float dltTime)
+           {
+          +    strafeMove = 0.0f;
+               kSMReload += dltTime * 0.7f;
+               if (kSMReload > 1.0f)
+                   kSMReload = 1.0f;
+          @@ -111,6 +112,7 @@
+                 impulse.y *= 2;
+               }*/
+           
+          +    playerWalkControlsActive = !shootgunMode && !isSpecialMode && task.task == npct_none;
+               if (task.task == npct_none)
+               {
+                   isEnableJump = true;
+          @@ -128,14 +130,17 @@
+                       }
+                       else if (GoBack(dltTime))
+                       {
+          -                if (!IsFight())
+          -                {
+          +                if (shootgunMode && IsFight())
+          +                {
+          +                    Recoil();
+          +                }
+          +                else
+          +                {
+          +                    // S is walking, not a backwards combat lunge.
+          +                    if (IsFight())
+          +                        SetRunMode(false);
+                               StartMove(true);
+                               StrafeWhenMove(dltTime);
+          -                }
+          -                else
+          -                {
+          -                    Recoil();
+                           }
+                       }
+                       else
+          @@ -462,7 +467,7 @@
+           
+               // return;
+           
+          -    if (!isSpecialMode)
+          +    if (!isSpecialMode && (shootgunMode || CanPlayerSideWalk()))
+               {
+                   CONTROL_STATE cs;
+                   if (core.Controls->GetControlState("ChrStrafeLeft", cs))
+          @@ -480,25 +485,20 @@
+                       }
+                   }
+               }
+          +    if (!shootgunMode && strafeMove != 0.0f)
+          +        SetRunMode(false);
+           }
+           
+           void Player::StrafeWhenStop(float dltTime)
+           {
+          +    // Keep the separate first-person gun mode unchanged.
+               StrafeWhenMove(dltTime);
+          -    if (IsFight())
+          +    if (shootgunMode && IsFight())
+               {
+                   if (strafeMove > 0.5f)
+          -        {
+                       StrafeRight();
+          -        }
+                   else if (strafeMove < -0.5f)
+          -        {
+                       StrafeLeft();
+          -        }
+          -        strafeMove = 0.0f;
+          -    }
+          -    else
+          -    {
+                   strafeMove = 0.0f;
+               }
+           }
+          STORM_MOVEMENT_PATCH
+          git apply --check "$RUNNER_TEMP/movement-v16.patch"
+          git apply "$RUNNER_TEMP/movement-v16.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -1499,6 +2003,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v15-Windows-x64
+          name: BNH-Schusssektoren-v16-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

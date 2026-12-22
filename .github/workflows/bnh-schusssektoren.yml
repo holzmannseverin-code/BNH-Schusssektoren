@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V14 - Alt-Tab Fix
+name: BNH Schusssektoren V15 - Stabilitaetsfix
 
 on:
   workflow_dispatch:
@@ -1213,6 +1213,260 @@ jobs:
           git apply --check "$RUNNER_TEMP/alt-tab-v14.patch"
           git apply "$RUNNER_TEMP/alt-tab-v14.patch"
 
+      - name: Land-HUD Speicherfehler und Grafikpuffer absichern
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/stability-v15.patch" <<'STORM_STABILITY_PATCH'
+          --- a/src/libs/battle_interface/src/land/battle_man_sign.cpp
+          +++ b/src/libs/battle_interface/src/land/battle_man_sign.cpp
+          @@ -39,6 +39,7 @@
+                   m_Man[n].nTexture = -1;
+           
+               m_bIsAlarmOn = false;
+          +    m_bAlarmUpDirection = true;
+               m_nAlarmTextureID = -1;
+               m_fAlarmTime = 0.0f;
+               m_fAlarmUpSpeed = 1.0f;
+          @@ -71,7 +72,10 @@
+               // buffer overflow
+               if (m_bMakeVertexFill)
+               {
+          -        FillVertexBuffer();
+          +        // Retry failed buffer allocations/locks without drawing stale data.
+          +        UpdateBuffers(m_nManQuantity);
+          +        if (!FillVertexBuffer())
+          +            return;
+                   m_bMakeVertexFill = false;
+               }
+           
+          @@ -157,6 +161,7 @@
+               FILLPOINT(m_pntBackIconSize, 128, 128);
+           
+               m_bIsAlarmOn = false;
+          +    m_bAlarmUpDirection = true;
+               m_nAlarmTextureID = -1;
+               m_dwAlarmHighColor = ARGB(255, 168, 28, 28);
+               m_dwAlarmLowColor = ARGB(64, 168, 28, 28);
+          @@ -488,35 +493,41 @@
+               m_nGunChargeSquareQ = nShipQ * 2;
+               m_nGunReloadSquareQ = nShipQ;
+               const auto nManSquareQ = nShipQ;
+          -    const int32_t nAlarmSquareQ = (m_bIsAlarmOn && (nShipQ > 0)) ? 1 : 0;
+          +    // Alarm can change in CheckDataChange() without a Recollect().
+          +    // Always reserve the extra quad whenever at least one portrait exists.
+          +    const int32_t nAlarmSquareQ = nShipQ > 0 ? 1 : 0;
+           
+               const auto nMaxSquareQ =
+                   std::max({m_nBackSquareQ, m_nManStateSquareQ, m_nGunChargeSquareQ, m_nGunReloadSquareQ, nManSquareQ});
+           
+          -    if (m_nMaxSquareQ != nMaxSquareQ)
+          +    if (m_nMaxSquareQ != nMaxSquareQ || (nMaxSquareQ > 0 && m_nIBufID < 0))
+               {
+                   m_nMaxSquareQ = nMaxSquareQ;
+                   INDEX_BUFFER_RELEASE(m_pRS, m_nIBufID);
+                   if (m_nMaxSquareQ > 0)
+          +        {
+                       m_nIBufID = m_pRS->CreateIndexBuffer(m_nMaxSquareQ * 6 * sizeof(uint16_t));
+          -        FillIndexBuffer();
+          -    }
+          -
+          -    if ((m_nBackSquareQ + m_nManStateSquareQ + m_nGunChargeSquareQ + m_nGunReloadSquareQ + nManSquareQ +
+          -         nAlarmSquareQ) != m_nSquareQ)
+          -    {
+          -        m_nSquareQ =
+          -            m_nBackSquareQ + m_nManStateSquareQ + m_nGunChargeSquareQ + m_nGunReloadSquareQ + nManSquareQ + nAlarmSquareQ;
+          +            if (!FillIndexBuffer())
+          +                INDEX_BUFFER_RELEASE(m_pRS, m_nIBufID);
+          +        }
+          +    }
+          +
+          +    const int32_t requiredSquares = m_nBackSquareQ + m_nManStateSquareQ + m_nGunChargeSquareQ +
+          +                                    m_nGunReloadSquareQ + nManSquareQ + nAlarmSquareQ;
+          +    if (requiredSquares != m_nSquareQ || (requiredSquares > 0 && m_nVBufID < 0))
+          +    {
+          +        m_nSquareQ = requiredSquares;
+                   VERTEX_BUFFER_RELEASE(m_pRS, m_nVBufID);
+          -        m_nVBufID = m_pRS->CreateVertexBuffer(BI_COLOR_VERTEX_FORMAT, m_nSquareQ * 4 * sizeof(BI_COLOR_VERTEX),
+          -                                              D3DUSAGE_WRITEONLY);
+          -    }
+          -}
+          -
+          -void BIManSign::FillIndexBuffer() const
+          +        if (m_nSquareQ > 0)
+          +            m_nVBufID = m_pRS->CreateVertexBuffer(BI_COLOR_VERTEX_FORMAT, m_nSquareQ * 4 * sizeof(BI_COLOR_VERTEX),
+          +                                                  D3DUSAGE_WRITEONLY);
+          +    }
+          +}
+          +
+          +bool BIManSign::FillIndexBuffer() const
+           {
+               if (m_nIBufID < 0)
+          -        return;
+          +        return false;
+               auto *pI = static_cast<uint16_t *>(m_pRS->LockIndexBuffer(m_nIBufID));
+               if (pI)
+               {
+          @@ -531,14 +542,27 @@
+                       pI[n * 6 + 5] = static_cast<uint16_t>(n * 4 + 3);
+                   }
+                   m_pRS->UnLockIndexBuffer(m_nIBufID);
+          -    }
+          -}
+          -
+          -void BIManSign::FillVertexBuffer()
+          +        return true;
+          +    }
+          +    return false;
+          +}
+          +
+          +bool BIManSign::FillVertexBuffer()
+           {
+               int32_t n;
+          -    if (m_nVBufID < 0)
+          -        return;
+          +    if (m_nManQuantity == 0)
+          +        return true;
+          +    if (m_nManQuantity < 0 || m_nManQuantity > MAX_MAN_QUANTITY || m_nVBufID < 0 || m_nIBufID < 0)
+          +        return false;
+          +
+          +    const int32_t requiredVertices = (7 * m_nManQuantity + (m_bIsAlarmOn ? 1 : 0)) * 4;
+          +    const auto requiredBytes = static_cast<std::size_t>(requiredVertices) * sizeof(BI_COLOR_VERTEX);
+          +    const int32_t bufferBytes = m_pRS->GetVertexBufferSize(m_nVBufID);
+          +    if (bufferBytes <= 0 || requiredBytes > static_cast<std::size_t>(bufferBytes))
+          +    {
+          +        core.Trace("BNH V15: Land HUD vertex buffer too small; skipping unsafe write");
+          +        return false;
+          +    }
+               auto *pV = static_cast<BI_COLOR_VERTEX *>(m_pRS->LockVertexBuffer(m_nVBufID));
+               if (pV)
+               {
+          @@ -595,7 +619,9 @@
+                   bottom_hud::ScaleVertices(pV, static_cast<std::size_t>(vn),
+                                             static_cast<float>(m_pRS->GetScreenSize().y));
+                   m_pRS->UnLockVertexBuffer(m_nVBufID);
+          -    }
+          +        return true;
+          +    }
+          +    return false;
+           }
+           
+           int32_t BIManSign::WriteSquareToVBuff(BI_COLOR_VERTEX *pv, const FRECT &uv, uint32_t color, const BIFPOINT &center,
+          --- a/src/libs/battle_interface/src/land/battle_man_sign.h
+          +++ b/src/libs/battle_interface/src/land/battle_man_sign.h
+          @@ -35,8 +35,8 @@
+               void Release();
+               int32_t CalculateManQuantity();
+               void UpdateBuffers(int32_t nShipQ);
+          -    void FillIndexBuffer() const;
+          -    void FillVertexBuffer();
+          +    bool FillIndexBuffer() const;
+          +    bool FillVertexBuffer();
+               int32_t WriteSquareToVBuff(BI_COLOR_VERTEX *pv, const FRECT &uv, uint32_t color, const BIFPOINT &center,
+                                       const FPOINT &size);
+               int32_t WriteSquareToVBuffWithProgress(BI_COLOR_VERTEX *pv, const FRECT &uv, uint32_t color, const BIFPOINT &center,
+          --- a/src/libs/renderer/src/s_device.cpp
+          +++ b/src/libs/renderer/src/s_device.cpp
+          @@ -2264,6 +2264,24 @@
+           void DX9RENDER::DrawBuffer(int32_t vbuff, int32_t stride, int32_t ibuff, int32_t minv, size_t numv, size_t startidx, size_t numtrg,
+                                      const char *cBlockName)
+           {
+          +    if (!d3d9 || ibuff < 0 || ibuff >= MAX_BUFFERS || !IndexBuffers[ibuff].buff ||
+          +        IndexBuffers[ibuff].size <= 0 || numtrg == 0 || numv == 0)
+          +        return;
+          +    const auto indexCapacity = static_cast<size_t>(IndexBuffers[ibuff].size) / sizeof(uint16_t);
+          +    if (startidx > indexCapacity || numtrg > (indexCapacity - startidx) / 3)
+          +        return;
+          +    if (vbuff >= 0)
+          +    {
+          +        if (vbuff >= MAX_BUFFERS || !VertexBuffers[vbuff].buff || VertexBuffers[vbuff].size <= 0 || stride <= 0)
+          +            return;
+          +        const auto vertexCapacity = static_cast<size_t>(VertexBuffers[vbuff].size) / static_cast<size_t>(stride);
+          +        if (numv > vertexCapacity)
+          +            return;
+          +        if (minv >= 0 && (static_cast<size_t>(minv) > vertexCapacity ||
+          +                          numv > vertexCapacity - static_cast<size_t>(minv)))
+          +            return;
+          +    }
+          +
+               bool bDraw = true;
+           
+               if (vbuff >= 0)
+          @@ -2420,13 +2438,16 @@
+           //################################################################################
+           void *DX9RENDER::LockVertexBuffer(int32_t id, uint32_t dwFlags)
+           {
+          -    if (VertexBuffers[id].pool == D3DPOOL_MANAGED)
+          +    if (id < 0 || id >= MAX_BUFFERS || !VertexBuffers[id].buff || VertexBuffers[id].size <= 0)
+          +        return nullptr;
+          +    auto &buffer = VertexBuffers[id];
+          +    if (buffer.pool == D3DPOOL_MANAGED)
+                   dwFlags &= ~(D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE);
+          -    uint8_t *ptr;
+          -    VertexBuffers[id].dwNumLocks++;
+          -    if (CHECKD3DERR(VertexBuffers[id].buff->Lock(0, VertexBuffers[id].size, (void **)&ptr, dwFlags)))
+          +    uint8_t *ptr = nullptr;
+          +    if (CHECKD3DERR(buffer.buff->Lock(0, buffer.size, (void **)&ptr, dwFlags)))
+                   return nullptr;
+           
+          +    buffer.dwNumLocks++;
+               dwNumLV++;
+               return ptr;
+           }
+          @@ -2434,32 +2455,42 @@
+           //################################################################################
+           void DX9RENDER::UnLockVertexBuffer(int32_t id)
+           {
+          -        VertexBuffers[id].dwNumLocks--;
+          -        CHECKD3DERR(VertexBuffers[id].buff->Unlock());
+          +    if (id < 0 || id >= MAX_BUFFERS || !VertexBuffers[id].buff || VertexBuffers[id].dwNumLocks == 0)
+          +        return;
+          +    auto &buffer = VertexBuffers[id];
+          +    if (!CHECKD3DERR(buffer.buff->Unlock()))
+          +        buffer.dwNumLocks--;
+           }
+           
+           int32_t DX9RENDER::GetVertexBufferSize(int32_t id)
+           {
+          +    if (id < 0 || id >= MAX_BUFFERS || !VertexBuffers[id].buff)
+          +        return 0;
+               return VertexBuffers[id].size;
+           }
+           
+           void *DX9RENDER::LockIndexBuffer(int32_t id, uint32_t dwFlags)
+           {
+          -    if (IndexBuffers[id].pool == D3DPOOL_MANAGED)
+          +    if (id < 0 || id >= MAX_BUFFERS || !IndexBuffers[id].buff || IndexBuffers[id].size <= 0)
+          +        return nullptr;
+          +    auto &buffer = IndexBuffers[id];
+          +    if (buffer.pool == D3DPOOL_MANAGED)
+                   dwFlags &= ~(D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE);
+               uint8_t *ptr = nullptr;
+          -    IndexBuffers[id].dwNumLocks++;
+          -    if (CHECKD3DERR(IndexBuffers[id].buff->Lock(0, IndexBuffers[id].size, (void **)&ptr, dwFlags)))
+          +    if (CHECKD3DERR(buffer.buff->Lock(0, buffer.size, (void **)&ptr, dwFlags)))
+                   return nullptr;
+          -
+          +    buffer.dwNumLocks++;
+               dwNumLI++;
+               return ptr;
+           }
+           
+           void DX9RENDER::UnLockIndexBuffer(int32_t id)
+           {
+          -        IndexBuffers[id].dwNumLocks--;
+          -        CHECKD3DERR(IndexBuffers[id].buff->Unlock());
+          +    if (id < 0 || id >= MAX_BUFFERS || !IndexBuffers[id].buff || IndexBuffers[id].dwNumLocks == 0)
+          +        return;
+          +    auto &buffer = IndexBuffers[id];
+          +    if (!CHECKD3DERR(buffer.buff->Unlock()))
+          +        buffer.dwNumLocks--;
+           }
+           
+           //################################################################################
+          STORM_STABILITY_PATCH
+          git apply --check "$RUNNER_TEMP/stability-v15.patch"
+          git apply "$RUNNER_TEMP/stability-v15.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -1245,6 +1499,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v14-Windows-x64
+          name: BNH-Schusssektoren-v15-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

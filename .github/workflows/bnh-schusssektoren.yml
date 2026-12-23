@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V19 - Seitenschritte im Schwertkampf
+name: BNH Schusssektoren V20 - Weltkarte und Fernglas
 
 on:
   workflow_dispatch:
@@ -2362,6 +2362,351 @@ jobs:
           git apply --check "$RUNNER_TEMP/sword-walk-v19.patch"
           git apply "$RUNNER_TEMP/sword-walk-v19.patch"
 
+      - name: Weltkarte und Fernglas verbessern
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/worldmap-spyglass-v20.patch" <<'STORM_WORLDMAP_SPYGLASS_PATCH'
+          --- a/src/libs/worldmap/src/wdm_camera.cpp
+          +++ b/src/libs/worldmap/src/wdm_camera.cpp
+          @@ -10,6 +10,11 @@
+           
+           #include "wdm_camera.h"
+           #include "wdm_player_ship.h"
+          +#include "core.h"
+          +#include "file_service.h"
+          +
+          +#include <algorithm>
+          +#include <cmath>
+           
+           //============================================================================================
+           
+          @@ -24,7 +29,15 @@
+           WdmCamera::WdmCamera()
+           {
+               pos = CVECTOR(0.0f, 120.0f, 0.0f);
+          -    ang = CVECTOR(1.0f, 0.0f, 0.0f);
+          +    // Pitch from the horizontal plane: stock was 1 radian (57.3 degrees).
+          +    // Stay safely between horizontal and straight down, including free mode.
+          +    float pitch = 45.0f;
+          +    if (const auto ini = fio->OpenIniFile(core.EngineIniFileName()))
+          +        pitch = ini->GetFloat("worldmap_camera", "pitch_degrees", pitch);
+          +    if (!std::isfinite(pitch))
+          +        pitch = 45.0f;
+          +    pitch = std::clamp(pitch, 35.0f, 85.0f);
+          +    ang = CVECTOR(pitch * WdmCamera_myPI / 180.0f, 0.0f, 0.0f);
+               wdmObjects->camera = this;
+               isInit = false;
+               realHeight = 0.0f;
+          --- a/src/libs/worldmap/src/wdm_islands.cpp
+          +++ b/src/libs/worldmap/src/wdm_islands.cpp
+          @@ -17,6 +17,8 @@
+           #include "wdm_ship.h"
+           #include "world_map.h"
+           #include "string_compare.hpp"
+          +
+          +#include <cmath>
+           
+           // ============================================================================================
+           // Collision data
+          @@ -347,7 +349,6 @@
+           // Read Island Data
+           void WdmIslands::SetIslandsData(ATTRIBUTES *apnt, bool isChange)
+           {
+          -    CVECTOR pos;
+               if (!isChange)
+               {
+                   LabelsRelease();
+          @@ -385,6 +386,9 @@
+                       core.Trace("World map: label \"%s\" will be skipping...", apnt->GetAttributeName(i));
+                       continue;
+                   }
+          +        // Each label needs its own locator position; updates must keep the
+          +        // existing position when its locator name has not changed.
+          +        CVECTOR pos{};
+                   // looking for a label among existing
+                   const uint32_t hash = MakeHashValue(id);
+                   int32_t index = LabelsFind(id, hash);
+          @@ -410,10 +414,13 @@
+                   }
+                   else
+                   {
+          +            pos = labels[index].pos;
+                       if (!storm::iEquals(labels[index].locatorName, locator))
+                       {
+          -                if (LabelsFindLocator(locator, pos))
+          +                CVECTOR newPos{};
+          +                if (LabelsFindLocator(locator, newPos))
+                           {
+          +                    pos = newPos;
+                               labels[index].locatorName = locator;
+                           }
+                       }
+          @@ -683,9 +690,9 @@
+               rs->GetViewport(&vp);
+               const auto w = static_cast<float>(vp.Width);
+               const auto h = static_cast<float>(vp.Height);
+          -    // Get the height of the camera
+          -    const float cameraHeight = wdmObjects->camera->realHeight;
+          -    const float dAlpha = core.GetDeltaTime() * (0.001f * 1.5f * 255.0f);
+          +    // Keep every island, port and shore label visible at all zoom levels.
+          +    if (!vp.Width || !vp.Height)
+          +        return;
+               // Projecting to the screen
+               labelSort.clear();
+               MTX_PRJ_VECTOR prjVertex;
+          @@ -693,30 +700,21 @@
+               {
+                   // Label
+                   Label &label = labels[i];
+          -        // Label transparency
+          -        if (label.heightView > cameraHeight)
+          -        {
+          -            label.alpha += dAlpha;
+          -            if (label.alpha > 255.0f)
+          -                label.alpha = 255.0f;
+          -        }
+          -        else
+          -        {
+          -            label.alpha -= dAlpha;
+          -            if (label.alpha < 0.0f)
+          -                label.alpha = 0.0f;
+          -        }
+          -        // If the label is not visible, then do nothing
+          -        if (label.alpha < 1.0f)
+          -            continue;
+          +        // No more zoom-based fading of the island labels.
+          +        label.alpha = 255.0f;
+                   // calculate the projection point
+                   // rs->DrawSphere(label.pos, 1.0f, 0xff00ff00);
+                   mtx.Projection(&label.pos, &prjVertex, 1, w * 0.5f, h * 0.5f, 0, 0);
+          -        // Rectangle on screen
+          -        label.l = prjVertex.x + label.dl; // label.dl;
+          -        label.t = prjVertex.y + 0;        // label.dt;
+          -        label.r = prjVertex.x + label.dr - label.dl;
+          -        label.b = prjVertex.y + label.db - label.dt;
+          +        // Never project labels from behind the camera or outside clip depth.
+          +        if (!std::isfinite(prjVertex.x) || !std::isfinite(prjVertex.y) ||
+          +            !std::isfinite(prjVertex.z) || !std::isfinite(prjVertex.rhw) ||
+          +            prjVertex.rhw <= 0.0f || prjVertex.z < 0.0f || prjVertex.z > 1.0f)
+          +            continue;
+          +        // Keep the original label placement, but clip its actual bounds.
+          +        label.l = prjVertex.x + label.dl;
+          +        label.t = prjVertex.y;
+          +        label.r = label.l + label.dr - label.dl;
+          +        label.b = label.t + label.db - label.dt;
+                   // If the label is not visible, then delete the entry
+                   if (label.l >= w || label.t >= h || label.r < 0.0f || label.b < 0.0f)
+                   {
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          @@ -11,6 +11,34 @@
+           #include "shared/battle_interface/msg_control.h"
+           #include "shared/events.h"
+           #include "shared/messages.h"
+          +#include "string_compare.hpp"
+          +
+          +#include <algorithm>
+          +#include <array>
+          +#include <cmath>
+          +
+          +namespace
+          +{
+          +// On PC, TelescopeOut is the inverse of the very same physical key.
+          +// Ignore that release event in toggle mode. Distinct controller bindings
+          +// still allow an independent close button.
+          +bool TelescopeBindingsShareKey()
+          +{
+          +    int32_t inKey = -1;
+          +    int32_t outKey = -1;
+          +    for (int32_t i = 0; i < core.Controls->GetControlsNum(); ++i)
+          +    {
+          +        USER_CONTROL desc{};
+          +        if (!core.Controls->GetControlDesc(i, desc) || !desc.name)
+          +            continue;
+          +        if (storm::iEquals(desc.name, "TelescopeIn"))
+          +            inKey = desc.system_code;
+          +        else if (storm::iEquals(desc.name, "TelescopeOut"))
+          +            outKey = desc.system_code;
+          +    }
+          +    return inKey >= 0 && inKey == outKey;
+          +}
+          +}
+           
+           void ISPYGLASS::ImageParam::Release()
+           {
+          @@ -164,12 +192,14 @@
+           
+           void ISPYGLASS::Execute(uint32_t delta_time)
+           {
+          -    CONTROL_STATE cs;
+          -    core.Controls->GetControlState("TelescopeIn", cs);
+          -    if (cs.state == CST_ACTIVATED)
+          -        core.Event("MSG_TELESCOPE_REQUEST", "l", 1);
+          -    core.Controls->GetControlState("TelescopeOut", cs);
+          -    if (cs.state == CST_ACTIVATED)
+          +    CONTROL_STATE in{};
+          +    CONTROL_STATE out{};
+          +    // Sample both controls every frame, but trigger only on a fresh press.
+          +    core.Controls->GetControlState("TelescopeIn", in);
+          +    core.Controls->GetControlState("TelescopeOut", out);
+          +    if (in.state == CST_ACTIVATED)
+          +        core.Event("MSG_TELESCOPE_REQUEST", "l", m_bIsOn ? 0 : 1);
+          +    else if (m_bIsOn && out.state == CST_ACTIVATED && !TelescopeBindingsShareKey())
+                   core.Event("MSG_TELESCOPE_REQUEST", "l", 0);
+           
+               if (m_bIsOn)
+          @@ -202,6 +232,7 @@
+           
+                   if (m_bIsPresentShipInfo)
+                   {
+          +            DrawTargetStatusBars();
+                       m_txtShipType.Print();
+                       m_txtShipName.Print();
+                       m_txtCannons.Print();
+          @@ -368,6 +399,10 @@
+                   m_Camera.bIsActive = false;
+                   m_Camera.bIsGrow = true;
+                   m_Camera.fCurUpdatingTime = 0.f;
+          +        m_fInfoKeepDelay = 0.f;
+          +        // Closing with a second key press restores the original zoom.
+          +        if (rs && std::isfinite(m_Camera.fOldPerspective) && m_Camera.fOldPerspective > 0.f)
+          +            rs->SetPerspective(m_Camera.fOldPerspective);
+           
+                   core.Event(TELESCOPE_ACTIVE, "l", 0);
+                   core.Event("BI_VISIBLE", "l", 1);
+          @@ -389,8 +424,12 @@
+               {
+                   m_ShipImage.pImage->SetColor(m_ShipImage.dwColor);
+                   m_ShipBack.pImage->SetColor(m_ShipBack.dwColor);
+          -        m_ShipHP.pImage->SetColor(m_ShipHP.dwColor);
+          -        m_ShipSP.pImage->SetColor(m_ShipSP.dwColor);
+          +        // A ship gets the three new horizontal bars. Forts retain their
+          +        // original status display (they have no normal ship crew/sail stats).
+          +        const auto *const target = g_ShipList.FindShip(m_nInfoCharacterIndex);
+          +        const bool horizontal = target && target->pAttr && target->pShip;
+          +        m_ShipHP.pImage->SetColor(horizontal ? (m_ShipHP.dwColor & 0xFFFFFF) : m_ShipHP.dwColor);
+          +        m_ShipSP.pImage->SetColor(horizontal ? (m_ShipSP.dwColor & 0xFFFFFF) : m_ShipSP.dwColor);
+                   m_Class.pImage->SetColor(m_Class.dwColor);
+                   m_Nation.pImage->SetColor(m_Nation.dwColor);
+                   m_Cannon.pImage->SetColor(m_Cannon.dwColor);
+          @@ -429,6 +468,85 @@
+               }
+           }
+           
+          +void ISPYGLASS::DrawTargetStatusBars() const
+          +{
+          +    // Do not cache attribute pointers: a ship may sink or leave between frames.
+          +    const auto *const target = g_ShipList.FindShip(m_nInfoCharacterIndex);
+          +    if (!rs || !target || !target->pAttr || !target->pShip || target->isDead)
+          +        return;
+          +    const auto *const attr = target->pAttr;
+          +    const auto *const stats = attr->GetAttributeClass("stats");
+          +    const auto *const crew = attr->GetAttributeClass("crew");
+          +    const auto maxValue = [stats](const char *name, float fallback) {
+          +        return stats ? stats->GetAttributeAsFloat(name, fallback) : fallback;
+          +    };
+          +    const auto fraction = [](float current, float maximum) {
+          +        if (!std::isfinite(current) || !std::isfinite(maximum) || maximum <= 0.f)
+          +            return 0.f;
+          +        return std::clamp(current / maximum, 0.f, 1.f);
+          +    };
+          +    // These are the same live values and stat overrides used by our own HUD.
+          +    // The target must still have been found by the original spyglass logic.
+          +    const float values[] = {
+          +        fraction(attr->GetAttributeAsFloat("HP", 0.f), maxValue("HP", static_cast<float>(target->maxHP))),
+          +        fraction(attr->GetAttributeAsFloat("SP", 0.f), maxValue("SP", static_cast<float>(target->maxSP))),
+          +        fraction(crew ? crew->GetAttributeAsFloat("quantity", 0.f) : 0.f,
+          +                 maxValue("MaxCrew", static_cast<float>(target->maxCrew)))};
+          +    const uint32_t colors[] = {
+          +        ARGB(255, 220, 75, 58),   // hull: red
+          +        ARGB(255, 84, 157, 241),  // sails: blue
+          +        ARGB(255, 109, 191, 95)   // crew: green
+          +    };
+          +
+          +    // Match the player's horizontal bars and portrait-relative dimensions.
+          +    // Use the actual spyglass icon rectangle, not fixed screen coordinates.
+          +    const auto &icon = m_ShipImage.rPos;
+          +    const float width = static_cast<float>(icon.right - icon.left);
+          +    const float iconHeight = static_cast<float>(icon.bottom - icon.top);
+          +    if (width < 16.f || iconHeight < 16.f)
+          +        return;
+          +    const float scale = iconHeight / 64.f;
+          +    const float height = 7.f * scale;
+          +    const float gap = 2.f * scale;
+          +    const float edge = 1.f * scale;
+          +    if (width <= 2.f * edge)
+          +        return;
+          +    const float left = static_cast<float>(icon.left);
+          +    const float right = left + width;
+          +    // The original class badge is immediately above the portrait; keep it.
+          +    const float bottom = static_cast<float>(std::min(icon.top, m_Class.rPos.top)) - 4.f * scale;
+          +    const float firstTop = bottom - 3.f * height - 2.f * gap;
+          +
+          +    std::array<BI_COLORONLY_VERTEX, 54> vertices{};
+          +    size_t count = 0;
+          +    const auto rect = [&](float x1, float y1, float x2, float y2, uint32_t color) {
+          +        if (x2 <= x1 || y2 <= y1)
+          +            return;
+          +        const BI_COLORONLY_VERTEX tl{CVECTOR(x1, y1, 1.f), 0.5f, color};
+          +        const BI_COLORONLY_VERTEX bl{CVECTOR(x1, y2, 1.f), 0.5f, color};
+          +        const BI_COLORONLY_VERTEX tr{CVECTOR(x2, y1, 1.f), 0.5f, color};
+          +        const BI_COLORONLY_VERTEX br{CVECTOR(x2, y2, 1.f), 0.5f, color};
+          +        vertices[count++] = tl;
+          +        vertices[count++] = bl;
+          +        vertices[count++] = tr;
+          +        vertices[count++] = tr;
+          +        vertices[count++] = bl;
+          +        vertices[count++] = br;
+          +    };
+          +    for (int i = 0; i < 3; ++i)
+          +    {
+          +        const float top = firstTop + i * (height + gap);
+          +        rect(left, top, right, top + height, ARGB(230, 115, 111, 98));
+          +        rect(left + edge, top + edge, right - edge, top + height - edge, ARGB(230, 18, 19, 23));
+          +        rect(left + edge, top + edge, left + edge + (width - 2.f * edge) * values[i],
+          +             top + height - edge, colors[i]);
+          +    }
+          +    if (count > 0)
+          +        rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, BI_COLORONLY_VERTEX_FORMAT,
+          +                            static_cast<uint32_t>(count / 3), vertices.data(), sizeof(BI_COLORONLY_VERTEX),
+          +                            "battle_only_color");
+          +}
+          +
+           void ISPYGLASS::FindNewTargetShip()
+           {
+               // get trace ray
+          @@ -444,7 +562,7 @@
+               auto *pMainSD = g_ShipList.GetMainCharacterShip();
+               for (auto *pSD = g_ShipList.GetShipRoot(); pSD; pSD = pSD->next)
+               {
+          -        if (pMainSD == pSD)
+          +        if (pMainSD == pSD || !pSD->pShip || pSD->isDead)
+                       continue;
+                   auto fTrace = pSD->pShip->Trace(src, dst);
+                   if (fTrace <= 1.f && fTrace < fFindedDistance)
+          @@ -483,7 +601,7 @@
+                       Vector vdst = *(Vector *)&dst;
+                       for (SHIP_DESCRIBE_LIST::SHIP_DESCR *pSD = g_ShipList.GetShipRoot(); pSD; pSD = pSD->next)
+                       {
+          -                if (pMainSD == pSD)
+          +                if (pMainSD == pSD || !pSD->pShip || pSD->isDead)
+                               continue;
+                           Sphere sph;
+                           const auto &vec = pSD->pShip->GetPos();
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.h
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.h
+          @@ -177,6 +177,7 @@
+               ATTRIBUTES *GetAttr(const char *pcAttrName) const;
+               void TurnOnTelescope(bool bTurnOn);
+               void SetShipInfo(int32_t nCharIndex);
+          +    void DrawTargetStatusBars() const;
+               void FindNewTargetShip();
+               void TurnOnSpyGlassCamera();
+               void ChangeTelescopeType(const char *pcTextureName, float fZoomScale, float fActivateTime, float fUpdateTime);
+          STORM_WORLDMAP_SPYGLASS_PATCH
+          git apply --check "$RUNNER_TEMP/worldmap-spyglass-v20.patch"
+          git apply "$RUNNER_TEMP/worldmap-spyglass-v20.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -2394,6 +2739,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v19-Windows-x64
+          name: BNH-Schusssektoren-v20-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

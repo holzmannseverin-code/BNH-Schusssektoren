@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V16 - Bewegungssteuerung
+name: BNH Schusssektoren V19 - Seitenschritte im Schwertkampf
 
 on:
   workflow_dispatch:
@@ -1971,6 +1971,397 @@ jobs:
           git apply --check "$RUNNER_TEMP/movement-v16.patch"
           git apply "$RUNNER_TEMP/movement-v16.patch"
 
+      - name: Weltkarten-Nationalitaeten integrieren
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/worldmap-nations-v17.patch" <<'STORM_WORLDMAP_NATIONS_PATCH'
+          --- a/src/libs/worldmap/src/wdm_ship.h
+          +++ b/src/libs/worldmap/src/wdm_ship.h
+          @@ -58,6 +58,10 @@
+               // true if free
+               static bool CheckPosition(float x, float z, float objRadius);
+           
+          +    // Display model only: unidentified encounters must stay unidentified.
+          +    std::string visibleNationModel;
+          +    CVECTOR nationMarkerAnchor{0.0f};
+          +
+               bool isLive;
+               bool isSelect;
+           
+          --- a/src/libs/worldmap/src/wdm_ship.cpp
+          +++ b/src/libs/worldmap/src/wdm_ship.cpp
+          @@ -64,12 +64,16 @@
+           bool WdmShip::Load(const char *modelName)
+           {
+               const auto res = WdmRenderModel::Load(modelName);
+          +    visibleNationModel = res && modelName ? modelName : "";
+               if (geo)
+               {
+                   GEOS::INFO ginfo;
+                   geo->GetInfo(ginfo);
+                   modelL05 = ginfo.boxsize.z * 0.25f;
+                   modelW05 = ginfo.boxsize.x * 0.25f;
+          +        nationMarkerAnchor = CVECTOR(ginfo.boxcenter.x,
+          +                                     ginfo.boxcenter.y + 0.5f * ginfo.boxsize.y,
+          +                                     ginfo.boxcenter.z);
+               }
+               return res;
+           }
+          --- a/src/libs/worldmap/src/world_map.cpp
+          +++ b/src/libs/worldmap/src/world_map.cpp
+          @@ -11,6 +11,13 @@
+           #include "world_map.h"
+           
+           #include <chrono>
+          +#include <algorithm>
+          +#include <cmath>
+          +#include <iterator>
+          +#include <string_view>
+          +
+          +#include "file_service.h"
+          +#include "wdm_interface_object.h"
+           
+           #include "shared/messages.h"
+           #include "core.h"
+          @@ -36,6 +43,164 @@
+           #endif
+           
+           CREATE_CLASS(WorldMap)
+          +
+          +namespace
+          +{
+          +// Keep the game's 3D ships and sail textures unchanged. A screen-space flag
+          +// and short nation code are drawn only for the already identifiable models.
+          +class BnhNationMarkers final : public WdmInterfaceObject
+          +{
+          +    struct Flag
+          +    {
+          +        const char *model;
+          +        const char *code;
+          +        const char *texture;
+          +        int atlasCell;
+          +        bool mirrored;
+          +        int32_t textureId = -1;
+          +    };
+          +
+          +    // The supplied WorldMapEnsigns atlas has five populated cells, in this
+          +    // order: Netherlands, England, France, Spain, pirates. The other nations
+          +    // have their own installed world-map flag textures.
+          +    static constexpr const char *ensigns = "WorldMap\\Interfaces\\WorldMapEnsigns.tga";
+          +    Flag flags[9] = {
+          +        {"dutch",      "NED", ensigns, 0, false},
+          +        {"british",    "ENG", ensigns, 1, false},
+          +        {"french",     "FRA", ensigns, 2, false},
+          +        {"spanish",    "ESP", ensigns, 3, false},
+          +        {"pirates",    "PIR", ensigns, 4, false},
+          +        {"portuguese", "POR", "WorldMap\\geometry\\flagpor.tga", -1, false},
+          +        {"swedish",    "SWE", "WorldMap\\geometry\\flagswe.tga", -1, false},
+          +        {"american",   "USA", "WorldMap\\geometry\\flaguss.tga", -1, true},
+          +        {"napoleonic", "FRA", "WorldMap\\geometry\\flagnap.tga", -1, true},
+          +    };
+          +
+          +    VDX9RENDER *renderer;
+          +    bool enabled = true;
+          +    bool showCodes = true;
+          +    float size = 28.0f;
+          +    int32_t fontHeight = 0;
+          +
+          +  public:
+          +    explicit BnhNationMarkers(VDX9RENDER *rs) : renderer(rs)
+          +    {
+          +        if (const auto ini = fio->OpenIniFile(core.EngineIniFileName()))
+          +        {
+          +            enabled = ini->GetInt("worldmap_nations", "enabled", 1) != 0;
+          +            showCodes = ini->GetInt("worldmap_nations", "labels", 1) != 0;
+          +            size = static_cast<float>(std::clamp(ini->GetInt("worldmap_nations", "flag_size", 28), 12, 64));
+          +        }
+          +        if (!enabled)
+          +            return;
+          +        // The renderer reference counts shared textures; balance every
+          +        // successful TextureCreate when the world map is closed.
+          +        for (auto &flag : flags)
+          +            flag.textureId = renderer->TextureCreate(flag.texture);
+          +    }
+          +
+          +    ~BnhNationMarkers() override
+          +    {
+          +        for (const auto &flag : flags)
+          +            if (flag.textureId >= 0)
+          +                renderer->TextureRelease(flag.textureId);
+          +    }
+          +
+          +    void LRender(VDX9RENDER *rs) override
+          +    {
+          +        if (!enabled || !wdmObjects || !wdmObjects->playerShip)
+          +            return;
+          +
+          +        D3DVIEWPORT9 vp{};
+          +        rs->GetViewport(&vp);
+          +        if (!vp.Width || !vp.Height)
+          +            return;
+          +        const float width = static_cast<float>(vp.Width);
+          +        const float height = static_cast<float>(vp.Height);
+          +        const float screenScale = std::clamp(height / 1080.0f, 0.65f, 2.0f);
+          +        const float flagHeight = size * screenScale;
+          +        fontHeight = rs->CharHeight(FONT_DEFAULT);
+          +        const float textScale = fontHeight > 0 ? (17.0f * screenScale / fontHeight) : 1.0f;
+          +        CMatrix view, projection, transform;
+          +        rs->GetTransform(D3DTS_VIEW, view);
+          +        rs->GetTransform(D3DTS_PROJECTION, projection);
+          +        transform.EqMultiply(view, projection);
+          +
+          +        for (const auto *ship : wdmObjects->ships)
+          +        {
+          +            // No new information for generic, invisible or unrecognised
+          +            // ships. Use the same distance fade as their existing model.
+          +            if (!ship || ship == wdmObjects->playerShip || ship->killMe ||
+          +                !ship->isLive || !ship->geo || !std::isfinite(ship->alpha) || ship->alpha < 0.15f)
+          +                continue;
+          +            const auto found = std::find_if(std::begin(flags), std::end(flags),
+          +                [ship](const Flag &f) { return storm::iEquals(ship->visibleNationModel, f.model); });
+          +            if (found == std::end(flags))
+          +                continue;
+          +            const Flag &flag = *found;
+          +            const bool drawFlag = flag.textureId >= 0;
+          +            const bool drawCode = fontHeight > 0 && (showCodes || !drawFlag);
+          +            if (!drawFlag && !drawCode)
+          +                continue;
+          +
+          +            auto shipTransform = ship->mtx;
+          +            CVECTOR anchor = shipTransform * ship->nationMarkerAnchor;
+          +            MTX_PRJ_VECTOR projected{};
+          +            transform.Projection(&anchor, &projected, 1, width * 0.5f, height * 0.5f, 0, 0);
+          +            if (!std::isfinite(projected.x) || !std::isfinite(projected.y) ||
+          +                !std::isfinite(projected.z) || !std::isfinite(projected.rhw) ||
+          +                projected.rhw <= 0.0f || projected.z < 0.0f || projected.z > 1.0f)
+          +                continue;
+          +
+          +            // Compact label: square heraldic tile or rectangular flag,
+          +            // followed by a high-contrast, shadowed three-letter code.
+          +            const float iconWidth = drawFlag ? flagHeight * (flag.atlasCell >= 0 ? 1.0f : 1.6f) : 0.0f;
+          +            const float iconHeight = flag.atlasCell >= 0 ? flagHeight : iconWidth * 0.5f;
+          +            const float textWidth = drawCode ? static_cast<float>(rs->StringWidth(
+          +                std::string_view(flag.code), FONT_DEFAULT, textScale)) : 0.0f;
+          +            const float gap = drawFlag && drawCode ? 4.0f * screenScale : 0.0f;
+          +            const float totalWidth = iconWidth + gap + textWidth;
+          +            const float x = projected.x - totalWidth * 0.5f;
+          +            const float y = projected.y - flagHeight - 4.0f * screenScale;
+          +            if (x < 0.0f || x + totalWidth > width || y < 0.0f || y + flagHeight > height)
+          +                continue;
+          +
+          +            // Fade with the ship, but keep the labels legible nearby.
+          +            const auto a = static_cast<uint32_t>(std::clamp(ship->alpha, 0.0f, 1.0f) * 255.0f);
+          +            const uint32_t color = (a << 24) | 0x00ffffff;
+          +            const float px = x + static_cast<float>(vp.X);
+          +            const float py = y + static_cast<float>(vp.Y);
+          +            if (drawFlag)
+          +            {
+          +                Vertex vertices[6]{};
+          +                FillRectCoord(vertices, px, py + (flagHeight - iconHeight) * 0.5f,
+          +                              iconWidth, iconHeight);
+          +                if (flag.atlasCell >= 0)
+          +                {
+          +                    // Inset half a texel to prevent neighbouring atlas cells bleeding in.
+          +                    constexpr float halfU = 0.5f / 512.0f;
+          +                    constexpr float halfV = 0.5f / 64.0f;
+          +                    FillRectUV(vertices, flag.atlasCell / 8.0f + halfU, halfV,
+          +                               1.0f / 8.0f - 2.0f * halfU, 1.0f - 2.0f * halfV);
+          +                }
+          +                else
+          +                {
+          +                    FillRectUV(vertices, flag.mirrored ? 1.0f : 0.0f, 0.0f,
+          +                               flag.mirrored ? -1.0f : 1.0f, 1.0f);
+          +                }
+          +                FillRectColor(vertices, color);
+          +                rs->TextureSet(0, flag.textureId);
+          +                DrawRects(vertices, 1, "WdmDrawMapBlend");
+          +            }
+          +            if (drawCode)
+          +                rs->ExtPrint(FONT_DEFAULT, color, 0, PR_ALIGN_LEFT, true, textScale, 0, 0,
+          +                             static_cast<int32_t>(px + iconWidth + gap),
+          +                             static_cast<int32_t>(py + (flagHeight - 17.0f * screenScale) * 0.5f),
+          +                             "%s", flag.code);
+          +        }
+          +    }
+          +};
+          +}
+           
+           //============================================================================================
+           
+          @@ -134,6 +299,8 @@
+               AddLObject(sea, -1);
+               // create clouds
+               AddLObject(AddObject(new WdmClouds()), 10000);
+          +    // After clouds, before the normal world-map HUD and compass.
+          +    AddLObject(AddObject(new BnhNationMarkers(rs)), 10001);
+               rs->ProgressView();
+               // Create a camera
+               camera = new WdmCameraStdCtrl();
+          STORM_WORLDMAP_NATIONS_PATCH
+          git apply --check "$RUNNER_TEMP/worldmap-nations-v17.patch"
+          git apply "$RUNNER_TEMP/worldmap-nations-v17.patch"
+
+      - name: Diagonales Laufen ohne Gehzwang integrieren
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/diagonal-run-v18.patch" <<'STORM_DIAGONAL_RUN_PATCH'
+          --- a/src/libs/location/src/player.cpp
+          +++ b/src/libs/location/src/player.cpp
+          @@ -485,7 +485,9 @@
+                       }
+                   }
+               }
+          -    if (!shootgunMode && strafeMove != 0.0f)
+          +    // A/D alone and backward steps remain walking. Do not override the
+          +    // normal run/walk input when the player is moving forward diagonally.
+          +    if (!shootgunMode && strafeMove != 0.0f && (!isMove || isBack))
+                   SetRunMode(false);
+           }
+           
+          --- a/src/libs/location/src/character.cpp
+          +++ b/src/libs/location/src/character.cpp
+          @@ -2102,11 +2102,15 @@
+                           }
+                           else
+                           {
+          -                    // Diagonal keys remain supported, but cap the combined
+          -                    // displacement at the current model's walking speed.
+          +                    // Preserve the actual forward running pace on W+A/D,
+          +                    // including animation blending and character speed factors.
+          +                    // Normalize the diagonal to that pace so it is not faster
+          +                    // than running straight. Walk and backward retain V16's cap.
+                               const float walkSpeed = fabsf(isFight ? (isBack ? fightbackwalk.speed : fightwalk.speed)
+                                                                    : (isBack ? backwalk.speed : walk.speed));
+          -                    const float limit = dltTime * (walkSpeed > 0.0f ? walkSpeed : 0.9f);
+          +                    const float limit = IsRun() && !isBack
+          +                                            ? fabsf(spd)
+          +                                            : dltTime * (walkSpeed > 0.0f ? walkSpeed : 0.9f);
+                               const float length = sqrtf(forward * forward + lateral * lateral);
+                               if (length > limit && length > 0.0f)
+                               {
+          STORM_DIAGONAL_RUN_PATCH
+          git apply --check "$RUNNER_TEMP/diagonal-run-v18.patch"
+          git apply "$RUNNER_TEMP/diagonal-run-v18.patch"
+
+      - name: Seitenschritte im Schwertkampf integrieren
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/sword-walk-v19.patch" <<'STORM_SWORD_WALK_PATCH'
+          --- a/src/libs/location/src/player.cpp
+          +++ b/src/libs/location/src/player.cpp
+          @@ -467,7 +467,7 @@
+           
+               // return;
+           
+          -    if (!isSpecialMode && (shootgunMode || CanPlayerSideWalk()))
+          +    if (!isSpecialMode && (shootgunMode || playerWalkControlsActive))
+               {
+                   CONTROL_STATE cs;
+                   if (core.Controls->GetControlState("ChrStrafeLeft", cs))
+          @@ -507,33 +507,14 @@
+           
+           bool Player::IsDoBlock()
+           {
+          -    //    return true;
+          -    CONTROL_STATE cs;
+          -    core.Controls->GetControlState("ChrBlock", cs);
+          -    if (cs.state == CST_ACTIVATED)
+          -    {
+          -        isSetBlock = true;
+          -    }
+          -    else if (cs.state == CST_INACTIVATED)
+          -    {
+          -        isSetBlock = false;
+          -    }
+          -    else if (cs.state == CST_INACTIVE)
+          -    {
+          -        core.Controls->GetControlState("ChrBlock2", cs);
+          -        if (cs.state == CST_ACTIVATED)
+          -        {
+          -            isSetBlock = true;
+          -        }
+          -        else if (cs.state == CST_INACTIVATED)
+          -        {
+          -            isSetBlock = false;
+          -        }
+          -    }
+          -    if (!IsFight())
+          -    {
+          -        isSetBlock = false;
+          -    }
+          +    CONTROL_STATE primary{};
+          +    CONTROL_STATE secondary{};
+          +    const auto held = [](const CONTROL_STATE &cs) {
+          +        return cs.state == CST_ACTIVATED || cs.state == CST_ACTIVE;
+          +    };
+          +    const bool key1 = core.Controls->GetControlState("ChrBlock", primary) && held(primary);
+          +    const bool key2 = core.Controls->GetControlState("ChrBlock2", secondary) && held(secondary);
+          +    isSetBlock = IsFight() && (key1 || key2);
+               return isSetBlock;
+           }
+           
+          --- a/src/libs/location/src/character.h
+          +++ b/src/libs/location/src/character.h
+          @@ -462,6 +462,7 @@
+               CVECTOR curPos, oldPos, colMove, grsPos, impulse;
+               float strafeMove;
+               bool playerSideWalkAvailable[2][2]{};
+          +    bool playerFightWalkAvailable = false;
+               bool playerWalkControlsActive = false;
+               bool CanPlayerSideWalk();
+               float seaY;
+          --- a/src/libs/location/src/character.cpp
+          +++ b/src/libs/location/src/character.cpp
+          @@ -2087,8 +2087,10 @@
+                       // A/D uses ordinary ground locomotion (the existing patch/collision
+                       // update below still applies), never a combat impulse or teleport.
+                       strafeAngle = 0.0f;
+          +            // A missing model-specific armed animation must not disable
+          +            // lateral movement in combat. Use the armed walk fallback below.
+                       const bool step = CanPlayerSideWalk() && fabsf(strafeMove) > 0.1f &&
+          -                              playerSideWalkAvailable[isFight ? 1 : 0][strafeMove > 0.0f ? 1 : 0];
+          +                              (isFight || playerSideWalkAvailable[0][strafeMove > 0.0f ? 1 : 0]);
+                       float forward = spd;
+                       float lateral = 0.0f;
+                       strafeVel = 0.0f;
+          @@ -3838,6 +3840,7 @@
+                   for (int mode = 0; mode < 2; ++mode)
+                       for (int side = 0; side < 2; ++side)
+                           playerSideWalkAvailable[mode][side] = a->Player(2).SetAction(bnhSideWalkNames[mode][side]);
+          +        playerFightWalkAvailable = fightwalk.name && a->Player(2).SetAction(fightwalk.name);
+                   a->Player(2).SetAction(nullptr);
+               }
+               // Move actions
+          @@ -4153,8 +4156,24 @@
+                               return;
+                           // Do not repeatedly attempt an unavailable action.
+                           playerSideWalkAvailable[mode][side] = false;
+          +            }
+          +            if (isFight)
+          +            {
+          +                // Older/custom models may not have a dedicated sword sidestep.
+          +                // Keep the sword out and animate the ordinary armed walk
+          +                // without adding forward velocity or a dodge impulse.
+          +                if (playerFightWalkAvailable)
+          +                {
+          +                    core.Send_Message(blade, "ll", MSG_BLADE_TRACE_OFF, 0);
+          +                    curIdleIndex = -1;
+          +                    curMove = nullptr;
+          +                    if (SetAction(fightwalk.name, 0.2f, 0.0f, turnSpeed))
+          +                        return;
+          +                    playerFightWalkAvailable = false;
+          +                }
+          +            }
+          +            else
+                           strafeVel = 0.0f;
+          -            }
+                   }
+                   if (!isFight)
+                   {
+          STORM_SWORD_WALK_PATCH
+          git apply --check "$RUNNER_TEMP/sword-walk-v19.patch"
+          git apply "$RUNNER_TEMP/sword-walk-v19.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -2003,6 +2394,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v16-Windows-x64
+          name: BNH-Schusssektoren-v19-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

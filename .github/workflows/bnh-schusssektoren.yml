@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V22 - Groessere Fernglas-Symbole
+name: BNH Schusssektoren V26 - Rote Inselnamen
 
 on:
   workflow_dispatch:
@@ -3488,6 +3488,380 @@ jobs:
           git apply --check "$RUNNER_TEMP/spyglass-icons-v22.patch"
           git apply "$RUNNER_TEMP/spyglass-icons-v22.patch"
 
+      - name: Hafenstaedte Diplomatie und Schiffsklasse V23
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/town-relations-class-v23.patch" <<'STORM_TOWN_RELATIONS_CLASS_V23_PATCH'
+          --- a/src/libs/worldmap/src/world_map.cpp
+          +++ b/src/libs/worldmap/src/world_map.cpp
+          @@ -12,6 +12,7 @@
+           
+           #include <chrono>
+           #include <algorithm>
+          +#include "v_data.h"
+           #include <cmath>
+           #include <iterator>
+           #include <string_view>
+          @@ -58,6 +59,7 @@
+                   int atlasCell;
+                   bool mirrored;
+                   int32_t textureId = -1;
+          +        int32_t relation = 0; // 0 = unavailable; 1 friend, 2 neutral, 3 enemy
+               };
+           
+               // The supplied WorldMapEnsigns atlas has five populated cells, in this
+          @@ -81,6 +83,106 @@
+               bool showCodes = true;
+               float size = 28.0f;
+               int32_t fontHeight = 0;
+          +    std::chrono::steady_clock::time_point nextRelationRefresh{};
+          +
+          +    void RefreshRelations()
+          +    {
+          +        // BNH's GetNationRelation2MainCharacter uses the current hoisted flag
+          +        // on the map, or the player's personal RM relations for a personal flag.
+          +        // Read the same script data without modifying it or calling script code
+          +        // while rendering. Cache only the small integer results, never pointers.
+          +        const auto now = std::chrono::steady_clock::now();
+          +        if (now < nextRelationRefresh)
+          +            return;
+          +        nextRelationRefresh = now + std::chrono::milliseconds(500);
+          +        for (auto &flag : flags)
+          +            flag.relation = 0;
+          +        auto *countVar = static_cast<VDATA *>(core.GetScriptVariable("NATIONS_QUANTITY"));
+          +        auto *nations = static_cast<VDATA *>(core.GetScriptVariable("Nations"));
+          +        auto *matrix = static_cast<VDATA *>(core.GetScriptVariable("NationsRelations"));
+          +        auto *characters = static_cast<VDATA *>(core.GetScriptVariable("Characters"));
+          +        auto *indexVar = static_cast<VDATA *>(core.GetScriptVariable("nMainCharacterIndex"));
+          +        int32_t count = 0, index = -1;
+          +        if (!countVar || !countVar->Get(count) || count <= 0 || count > 32 ||
+          +            !nations || !nations->IsArray() || static_cast<uint32_t>(count) > nations->GetElementsNum() ||
+          +            !characters || !characters->IsArray() || !indexVar || !indexVar->Get(index) ||
+          +            index < 0 || static_cast<uint32_t>(index) >= characters->GetElementsNum())
+          +            return;
+          +        const auto *player = characters->GetAClass(index);
+          +        if (!player || !player->GetAttribute("nation"))
+          +            return;
+          +        const auto playerNation = static_cast<int32_t>(player->GetAttributeAsDword("nation", -2));
+          +        if (playerNation < -1 || playerNation >= count)
+          +            return;
+          +        if (playerNation >= 0 && (!matrix || !matrix->IsArray() ||
+          +            matrix->GetElementsNum() < static_cast<uint32_t>(count * count)))
+          +            return;
+          +        const auto *personal = player->GetAttributeClass("nations");
+          +        for (int32_t i = 0; i < count; ++i)
+          +        {
+          +            const auto *nation = nations->GetAClass(i);
+          +            if (!nation || nation->GetAttributeAsDword("disabled", 0) != 0)
+          +                continue;
+          +            const char *model = nation->GetAttribute("worldMapShip");
+          +            if (!model || !*model)
+          +                continue;
+          +            int32_t relation = 0;
+          +            if (playerNation >= 0)
+          +            {
+          +                if (!matrix->Get(relation, static_cast<uint32_t>(playerNation * count + i)))
+          +                    continue;
+          +            }
+          +            else
+          +            {
+          +                const auto key = std::to_string(i);
+          +                const auto *entry = personal ? personal->GetAttributeClass(key.c_str()) : nullptr;
+          +                const float points = entry ? entry->GetAttributeAsFloat("Relation", -30.0f) : -30.0f;
+          +                if (!std::isfinite(points))
+          +                    continue;
+          +                relation = points <= -60.0f ? 3 : (points < 0.0f ? 2 : 1);
+          +            }
+          +            if (relation < 1 || relation > 3)
+          +                continue;
+          +            for (auto &flag : flags)
+          +                if (storm::iEquals(std::string_view(flag.model), std::string_view(model)))
+          +                    flag.relation = relation;
+          +        }
+          +    }
+          +
+          +    static void DrawRelationMark(VDX9RENDER *rs, float x, float y, float side, uint32_t alpha, int32_t relation)
+          +    {
+          +        // A compact dark-backed glyph: + friend, - neutral, X enemy.
+          +        // No external images or new GPU resources are needed.
+          +        const uint32_t rgb = relation == 1 ? 0x0075db82 : (relation == 2 ? 0x00f2cf66 : 0x00f26c62);
+          +        const uint32_t foreground = (alpha << 24) | rgb;
+          +        const uint32_t background = ((alpha * 165 / 255) << 24) | 0x00151b20;
+          +        struct V { float x, y, z, rhw; uint32_t color; };
+          +        V vertices[18]{};
+          +        int32_t count = 0;
+          +        const auto quad = [&](float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy, uint32_t c) {
+          +            vertices[count++] = {ax, ay, 0.f, 0.5f, c};
+          +            vertices[count++] = {bx, by, 0.f, 0.5f, c};
+          +            vertices[count++] = {cx, cy, 0.f, 0.5f, c};
+          +            vertices[count++] = {cx, cy, 0.f, 0.5f, c};
+          +            vertices[count++] = {bx, by, 0.f, 0.5f, c};
+          +            vertices[count++] = {dx, dy, 0.f, 0.5f, c};
+          +        };
+          +        quad(x,y,x,y+side,x+side,y,x+side,y+side,background);
+          +        const float cx=x+side*0.5f, cy=y+side*0.5f, r=side*0.31f, t=side*0.085f;
+          +        if (relation == 1 || relation == 2)
+          +        {
+          +            quad(cx-r,cy-t,cx-r,cy+t,cx+r,cy-t,cx+r,cy+t,foreground);
+          +            if (relation == 1)
+          +                quad(cx-t,cy-r,cx-t,cy+r,cx+t,cy-r,cx+t,cy+r,foreground);
+          +        }
+          +        else
+          +        {
+          +            quad(cx-r,cy-r+t,cx-r+t,cy-r,cx+r-t,cy+r,cx+r,cy+r-t,foreground);
+          +            quad(cx-r,cy+r-t,cx-r+t,cy+r,cx+r-t,cy-r,cx+r,cy-r+t,foreground);
+          +        }
+          +        rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
+          +                            count / 3, vertices, sizeof(V), "battle_only_color");
+          +    }
+           
+             public:
+               explicit BnhNationMarkers(VDX9RENDER *rs) : renderer(rs)
+          @@ -119,6 +221,7 @@
+                   const float height = static_cast<float>(vp.Height);
+                   const float screenScale = std::clamp(height / 1080.0f, 0.65f, 2.0f);
+                   const float flagHeight = size * screenScale;
+          +        RefreshRelations();
+                   fontHeight = rs->CharHeight(FONT_DEFAULT);
+                   const float textScale = fontHeight > 0 ? (17.0f * screenScale / fontHeight) : 1.0f;
+                   CMatrix view, projection, transform;
+          @@ -159,7 +262,10 @@
+                       const float textWidth = drawCode ? static_cast<float>(rs->StringWidth(
+                           std::string_view(flag.code), FONT_DEFAULT, textScale)) : 0.0f;
+                       const float gap = drawFlag && drawCode ? 4.0f * screenScale : 0.0f;
+          -            const float totalWidth = iconWidth + gap + textWidth;
+          +            const bool drawRelation = flag.relation >= 1 && flag.relation <= 3;
+          +            const float relationSide = 15.0f * screenScale;
+          +            const float relationGap = drawRelation ? 4.0f * screenScale : 0.0f;
+          +            const float totalWidth = iconWidth + gap + textWidth + relationGap + (drawRelation ? relationSide : 0.f);
+                       const float x = projected.x - totalWidth * 0.5f;
+                       const float y = projected.y - flagHeight - 4.0f * screenScale;
+                       if (x < 0.0f || x + totalWidth > width || y < 0.0f || y + flagHeight > height)
+          @@ -197,6 +303,9 @@
+                                        static_cast<int32_t>(px + iconWidth + gap),
+                                        static_cast<int32_t>(py + (flagHeight - 17.0f * screenScale) * 0.5f),
+                                        "%s", flag.code);
+          +            if (drawRelation)
+          +                DrawRelationMark(rs, px + iconWidth + gap + textWidth + relationGap,
+          +                    py + (flagHeight - relationSide) * 0.5f, relationSide, a, flag.relation);
+                   }
+               }
+           };
+          --- a/src/libs/worldmap/src/wdm_islands.cpp
+          +++ b/src/libs/worldmap/src/wdm_islands.cpp
+          @@ -18,7 +18,9 @@
+           #include "world_map.h"
+           #include "string_compare.hpp"
+           
+          +#include <algorithm>
+           #include <cmath>
+          +#include <string_view>
+           
+           // ============================================================================================
+           // Collision data
+          @@ -436,6 +438,8 @@
+                   // Blanking height
+                   labels[index].heightView = heightView;
+                   labels[index].weight = weight;
+          +        const char *type = a->GetAttribute("type");
+          +        labels[index].isTown = type && storm::iEquals(std::string_view(type), std::string_view("Town"));
+                   // Line Sizes
+                   const float textWidth =
+                       static_cast<float>(wdmObjects->rs->StringWidth((char *)labels[index].text.c_str(), labels[index].font));
+          @@ -457,7 +461,7 @@
+                       labels[index].iconX = 0.0f;
+                       labels[index].iconY = (labelHeight - icons.h) * 0.5f;
+                       // Text position
+          -            labels[index].textX = icons.h + 4.0f;
+          +            labels[index].textX = icons.w + 4.0f;
+                       labels[index].textY = (labelHeight - textHeight) * 0.5f;
+                   }
+                   else
+          @@ -724,15 +728,34 @@
+               }
+               // place the labels so that they do not overlap in order
+               // !!!
+          -    // Draw icons and write text
+          +    // Draw shores/island names first, then towns on top without hiding any.
+          +    for (int pass = 0; pass < 2; ++pass)
+               for (int32_t i = 0; i < labelSort.size(); i++)
+               {
+                   // Label
+                   Label &label = labels[labelSort[i]];
+          -        // writing a text
+          +        if (label.isTown != (pass == 1))
+          +            continue;
+                   const uint32_t color = (static_cast<int32_t>(label.alpha) << 24) | 0xffffff;
+          -        rs->Print(label.font, color, static_cast<int32_t>(label.l + label.textX), static_cast<int32_t>(label.t + label.textY),
+          -                  (char *)label.text.c_str());
+          +        if (label.isTown)
+          +        {
+          +            // Subtle 48% dark backing, fitted to the actual flag and text.
+          +            const float pad = std::clamp(h / 360.0f, 2.0f, 6.0f);
+          +            const float l = label.l - pad, r = label.r + pad;
+          +            const float t = label.t - pad * 0.5f, b = label.b + pad * 0.5f;
+          +            struct V { float x, y, z, rhw; uint32_t color; };
+          +            constexpr uint32_t background = 0x7b131e25;
+          +            const V vertices[4] = {{l,t,0.f,0.5f,background}, {l,b,0.f,0.5f,background},
+          +                                   {r,t,0.f,0.5f,background}, {r,b,0.f,0.5f,background}};
+          +            rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, 2,
+          +                                vertices, sizeof(V), "battle_only_color");
+          +            rs->ExtPrint(label.font, 0xffffe8b5, 0, PR_ALIGN_LEFT, true, 1.f, 0, 0,
+          +                         static_cast<int32_t>(label.l + label.textX), static_cast<int32_t>(label.t + label.textY),
+          +                         "%s", label.text.c_str());
+          +        }
+          +        else
+          +            rs->Print(label.font, color, static_cast<int32_t>(label.l + label.textX),
+          +                      static_cast<int32_t>(label.t + label.textY), "%s", label.text.c_str());
+                   // Draw a picture
+                   if (label.icon < 0)
+                       continue;
+          --- a/src/libs/worldmap/src/wdm_islands.h
+          +++ b/src/libs/worldmap/src/wdm_islands.h
+          @@ -53,6 +53,7 @@
+                   int32_t font;               // Font index in font array
+                   int32_t icon;               // Image index
+                   uint32_t weight;         // Offset weight
+          +        bool isTown = false;     // Town/port, not an island or shore label
+                   std::string id;          // Label ID
+                   uint32_t idHash;         // Hash value of identifier
+                   int32_t next;               // Next label on the list
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.h
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.h
+          @@ -178,6 +178,8 @@
+               void TurnOnTelescope(bool bTurnOn);
+               void SetShipInfo(int32_t nCharIndex);
+               void DrawTargetStatusBars() const;
+          +    void DrawTargetClass() const;
+          +    int32_t m_nDisplayedShipClass = -1;
+               void EnlargeInfoDisplay();
+               void FindNewTargetShip();
+               void TurnOnSpyGlassCamera();
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          @@ -317,6 +317,7 @@
+                   if (m_bIsPresentShipInfo)
+                   {
+                       DrawTargetStatusBars();
+          +            DrawTargetClass();
+                       m_txtShipType.Print();
+                       m_txtShipName.Print();
+                       m_txtCannons.Print();
+          @@ -497,6 +498,7 @@
+           {
+               // if( m_nInfoCharacterIndex == nCharIndex ) return;
+               m_nInfoCharacterIndex = nCharIndex;
+          +    m_nDisplayedShipClass = -1;
+               if (m_nInfoCharacterIndex < 0)
+                   m_bIsPresentShipInfo = false;
+               else
+          @@ -514,7 +516,21 @@
+                   const bool horizontal = target && target->pAttr && target->pShip;
+                   m_ShipHP.pImage->SetColor(horizontal ? (m_ShipHP.dwColor & 0xFFFFFF) : m_ShipHP.dwColor);
+                   m_ShipSP.pImage->SetColor(horizontal ? (m_ShipSP.dwColor & 0xFFFFFF) : m_ShipSP.dwColor);
+          -        m_Class.pImage->SetColor(m_Class.dwColor);
+          +        // The script's info-quality filter may suppress the class. Resolve
+          +        // it using the same existing event as the player's HUD, only for a
+          +        // live ship that the spyglass has identified.
+          +        if (horizontal && !target->isDead && (m_nDisplayedShipClass < 1 || m_nDisplayedShipClass > 8))
+          +        {
+          +            if (auto *data = core.Event("evntGetCharacterShipClass", "l", m_nInfoCharacterIndex))
+          +            {
+          +                const int32_t shipClass = data->GetInt();
+          +                if (shipClass >= 1 && shipClass <= 8)
+          +                    m_nDisplayedShipClass = shipClass;
+          +            }
+          +        }
+          +        const bool numbered = horizontal && !target->isDead && m_nDisplayedShipClass >= 1 &&
+          +                              m_nDisplayedShipClass <= 8 && m_txtShipType.nFontID >= 0;
+          +        m_Class.pImage->SetColor(numbered ? (m_Class.dwColor & 0xFFFFFF) : m_Class.dwColor);
+                   m_Nation.pImage->SetColor(m_Nation.dwColor);
+                   m_Cannon.pImage->SetColor(m_Cannon.dwColor);
+                   m_Sail.pImage->SetColor(m_Sail.dwColor);
+          @@ -550,6 +566,27 @@
+                   m_ImgCaptainNavigation.pImage->SetColor(0xFFFFFF);
+                   m_ImgCaptainBoarding.pImage->SetColor(0xFFFFFF);
+               }
+          +}
+          +
+          +void ISPYGLASS::DrawTargetClass() const
+          +{
+          +    const auto *target = g_ShipList.FindShip(m_nInfoCharacterIndex);
+          +    if (!rs || !target || !target->pAttr || !target->pShip || target->isDead ||
+          +        m_nDisplayedShipClass < 1 || m_nDisplayedShipClass > 8 || m_txtShipType.nFontID < 0)
+          +        return;
+          +    const auto &r = m_Class.rPos;
+          +    const int32_t font = m_txtShipType.nFontID;
+          +    const float fontHeight = static_cast<float>(rs->CharHeight(font));
+          +    if (fontHeight <= 0.f || r.right <= r.left || r.bottom <= r.top)
+          +        return;
+          +    // Use the existing class-badge strip directly below the health bars.
+          +    const std::string label = "Klasse " + std::to_string(m_nDisplayedShipClass);
+          +    float scale = (r.bottom - r.top) / fontHeight;
+          +    const float width = static_cast<float>(rs->StringWidth(label, font, scale));
+          +    if (width > r.right - r.left && width > 0.f)
+          +        scale *= (r.right - r.left) / width;
+          +    rs->ExtPrint(font, 0xffffe8b5, 0, PR_ALIGN_CENTER, true, scale, 0, 0,
+          +                 (r.left + r.right) / 2, r.top, "%s", label.c_str());
+           }
+           
+           void ISPYGLASS::DrawTargetStatusBars() const
+          @@ -775,6 +812,7 @@
+           
+               m_txtShipName.sText = pcShipName;
+               m_txtShipType.sText = pcShipType;
+          +    m_nDisplayedShipClass = nShipClass >= 1 && nShipClass <= 8 ? nShipClass : -1;
+           
+               // distance to -->
+               if (fSailTo >= 0.f)
+          STORM_TOWN_RELATIONS_CLASS_V23_PATCH
+          git apply --check "$RUNNER_TEMP/town-relations-class-v23.patch"
+          git apply "$RUNNER_TEMP/town-relations-class-v23.patch"
+
+      - name: Rote Inselnamen V26
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/red-island-names-v26.patch" <<'STORM_RED_ISLAND_NAMES_V26_PATCH'
+          --- a/src/libs/worldmap/src/wdm_islands.h
+          +++ b/src/libs/worldmap/src/wdm_islands.h
+          @@ -54,6 +54,7 @@
+                   int32_t icon;               // Image index
+                   uint32_t weight;         // Offset weight
+                   bool isTown = false;     // Town/port, not an island or shore label
+          +        bool isIsland = false;   // Red text for island names only
+                   std::string id;          // Label ID
+                   uint32_t idHash;         // Hash value of identifier
+                   int32_t next;               // Next label on the list
+          --- a/src/libs/worldmap/src/wdm_islands.cpp
+          +++ b/src/libs/worldmap/src/wdm_islands.cpp
+          @@ -440,6 +440,7 @@
+                   labels[index].weight = weight;
+                   const char *type = a->GetAttribute("type");
+                   labels[index].isTown = type && storm::iEquals(std::string_view(type), std::string_view("Town"));
+          +        labels[index].isIsland = type && storm::iEquals(std::string_view(type), std::string_view("Island"));
+                   // Line Sizes
+                   const float textWidth =
+                       static_cast<float>(wdmObjects->rs->StringWidth((char *)labels[index].text.c_str(), labels[index].font));
+          @@ -750,6 +751,15 @@
+                       rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, 2,
+                                           vertices, sizeof(V), "battle_only_color");
+                       rs->ExtPrint(label.font, 0xffffe8b5, 0, PR_ALIGN_LEFT, true, 1.f, 0, 0,
+          +                         static_cast<int32_t>(label.l + label.textX), static_cast<int32_t>(label.t + label.textY),
+          +                         "%s", label.text.c_str());
+          +        }
+          +        else if (label.isIsland)
+          +        {
+          +            // Light red and a dark text shadow distinguish island names.
+          +            // Keep the original label placement, size and visibility.
+          +            const uint32_t red = (color & 0xff000000u) | 0x00ff7070u;
+          +            rs->ExtPrint(label.font, red, 0, PR_ALIGN_LEFT, true, 1.f, 0, 0,
+                                    static_cast<int32_t>(label.l + label.textX), static_cast<int32_t>(label.t + label.textY),
+                                    "%s", label.text.c_str());
+                   }
+          STORM_RED_ISLAND_NAMES_V26_PATCH
+          git apply --check "$RUNNER_TEMP/red-island-names-v26.patch"
+          git apply "$RUNNER_TEMP/red-island-names-v26.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -3520,6 +3894,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v22-Windows-x64
+          name: BNH-Schusssektoren-v26-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

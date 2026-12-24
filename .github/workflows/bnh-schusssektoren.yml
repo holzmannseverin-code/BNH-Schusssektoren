@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V20 - Weltkarte und Fernglas
+name: BNH Schusssektoren V22 - Groessere Fernglas-Symbole
 
 on:
   workflow_dispatch:
@@ -2707,6 +2707,787 @@ jobs:
           git apply --check "$RUNNER_TEMP/worldmap-spyglass-v20.patch"
           git apply "$RUNNER_TEMP/worldmap-spyglass-v20.patch"
 
+      - name: V21 DirectX-Reset und Ressourcenverwaltung stabilisieren
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/stability-v21.patch" <<'STORM_V21_PATCH'
+          diff --git a/src/libs/battle_interface/src/sea/battle_navigator.cpp b/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          index ecb33e0..f028725 100644
+          --- a/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          @@ -1300,6 +1300,9 @@ int32_t BATTLE_NAVIGATOR::SetRectangleSegVertexTex(BI_ONETEXTURE_VERTEX *v, floa
+           
+           void BATTLE_NAVIGATOR::SetIsland()
+           {
+          +    // Rebuilding the island image must not overwrite an existing COM reference.
+          +    rs->Release(m_pIslandTexture);
+          +    m_pIslandTexture = nullptr;
+               CVECTOR posCenter{};
+               float islSize = 0;
+           
+          diff --git a/src/libs/editor/include/storm/editor/engine_editor.hpp b/src/libs/editor/include/storm/editor/engine_editor.hpp
+          index 41c14e1..af16995 100644
+          --- a/src/libs/editor/include/storm/editor/engine_editor.hpp
+          +++ b/src/libs/editor/include/storm/editor/engine_editor.hpp
+          @@ -30,7 +30,8 @@ class EngineEditor final
+           
+               void StartFrame();
+               void EndFrame();
+          -
+          +    void OnLostDevice();
+          +    void OnResetDevice();
+               void ProcessEvent(SDL_Event &event);
+           
+               bool IsFocused() const;
+          diff --git a/src/libs/editor/src/storm/editor/engine_editor.cpp b/src/libs/editor/src/storm/editor/engine_editor.cpp
+          index 100b7b9..fd65c99 100644
+          --- a/src/libs/editor/src/storm/editor/engine_editor.cpp
+          +++ b/src/libs/editor/src/storm/editor/engine_editor.cpp
+          @@ -26,7 +26,7 @@ class EngineEditor::Impl final {
+           public:
+               static std::vector<EditorToolConfig> tools_;
+           
+          -    std::array<bool, 5> debugFlags_;
+          +    std::array<bool, 5> debugFlags_{};
+           
+               ImGuiContext *imgui_;
+           
+          @@ -112,6 +112,20 @@ void EngineEditor::EndFrame()
+           #endif WIN32
+           }
+           
+          +void EngineEditor::OnLostDevice()
+          +{
+          +#ifdef _WIN32
+          +    ImGui_ImplDX9_InvalidateDeviceObjects();
+          +#endif
+          +}
+          +
+          +void EngineEditor::OnResetDevice()
+          +{
+          +#ifdef _WIN32
+          +    ImGui_ImplDX9_CreateDeviceObjects();
+          +#endif
+          +}
+          +
+           void EngineEditor::ProcessEvent(SDL_Event &event)
+           {
+               ImGui_ImplSDL2_ProcessEvent(&event);
+          diff --git a/src/libs/location/src/fader.cpp b/src/libs/location/src/fader.cpp
+          index e8c16d2..22f1273 100644
+          --- a/src/libs/location/src/fader.cpp
+          +++ b/src/libs/location/src/fader.cpp
+          @@ -315,7 +315,7 @@ void Fader::Realize(uint32_t delta_time)
+                               core.Trace("Fader: GetRenderTargetAsTexture failed");
+                           }
+                       }
+          -            else {
+          +            else if (tex) {
+                           rs->SetTexture(0, tex);
+                           rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST,
+                                               D3DFVF_XYZRHW  | D3DFVF_TEX1 | D3DFVF_TEXTUREFORMAT2, 2, drawbuf_base, sizeof(drawbuf_base[0]), "Fader");
+          diff --git a/src/libs/model/src/model.cpp b/src/libs/model/src/model.cpp
+          index 659f5a4..683fa90 100644
+          --- a/src/libs/model/src/model.cpp
+          +++ b/src/libs/model/src/model.cpp
+          @@ -744,13 +744,18 @@ void MODELR::FindPlanes(const CMatrix &view, const CMatrix &proj)
+           
+           void MODELR::LostRender()
+           {
+          -    root->ReleaseGeometry();
+          +    if (root)
+          +        root->ReleaseGeometry();
+               rs->Release(d3dDestVB);
+          +    d3dDestVB = nullptr;
+           }
+           
+           void MODELR::RestoreRender()
+           {
+          -    root->RestoreGeometry();
+          +    if (root)
+          +        root->RestoreGeometry();
+          +    for (auto &position : aniPos)
+          +        position = -2.0f;
+               const int32_t fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_TEXTUREFORMAT2 | D3DFVF_TEX1;
+               if (nAniVerts)
+                   rs->CreateVertexBuffer(sizeof(GEOS::VERTEX0) * nAniVerts, D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC, fvf,
+          diff --git a/src/libs/renderer/src/s_device.cpp b/src/libs/renderer/src/s_device.cpp
+          index f90ba70..e9cedbb 100644
+          --- a/src/libs/renderer/src/s_device.cpp
+          +++ b/src/libs/renderer/src/s_device.cpp
+          @@ -115,15 +115,35 @@ class LostDeviceSentinel : public SERVICE
+           
+                   const HRESULT status = device->TestCooperativeLevel();
+                   if (status == D3D_OK)
+          +        {
+          +            attempts_ = 0;
+                       return;
+          -        if (status == D3DERR_DEVICENOTRESET && renderer->ResetDevice())
+          -            return;
+          +        }
+          +
+          +        // Device reset can only be attempted after D3DERR_DEVICENOTRESET.
+          +        // Back off after failure instead of hammering the driver ten times per second.
+          +        const uint32_t now = SDL_GetTicks();
+          +        const uint32_t retryDelay = attempts_ >= 5 ? 5000U : 1000U;
+          +        if (status == D3DERR_DEVICENOTRESET &&
+          +            (attempts_ == 0 || now - lastAttempt_ >= retryDelay))
+          +        {
+          +            lastAttempt_ = now;
+          +            if (renderer->ResetDevice())
+          +            {
+          +                attempts_ = 0;
+          +                return;
+          +            }
+          +            ++attempts_;
+          +            if (attempts_ == 5)
+          +                spdlog::warn("BNH V21: device reset still failing; retrying every 5 seconds");
+          +        }
+           
+          -        // Leave the SDL message loop responsive and avoid hundreds of resets
+          -        // per second while another game owns the display.
+                   core.stopFrameProcessing();
+          -        SDL_Delay(100);
+          +        SDL_Delay(50);
+               }
+          +
+          +    uint32_t attempts_ = 0;
+          +    uint32_t lastAttempt_ = 0;
+           };
+           CREATE_SERVICE(LostDeviceSentinel)
+           
+          @@ -1188,8 +1208,16 @@ void DX9RENDER::MakePostProcess()
+                   return;
+           
+               IDirect3DStateBlock9 *pStateBlock = nullptr;
+          -    d3d9->CreateStateBlock(D3DSBT_ALL, &pStateBlock);
+          -    pStateBlock->Capture();
+          +    if (FAILED(d3d9->CreateStateBlock(D3DSBT_ALL, &pStateBlock)) || !pStateBlock)
+          +    {
+          +        S_RELEASE(pStateBlock, 0);
+          +        return;
+          +    }
+          +    if (FAILED(pStateBlock->Capture()))
+          +    {
+          +        S_RELEASE(pStateBlock, 0);
+          +        return;
+          +    }
+           
+               bNeedCopyToScreen = false;
+           
+          @@ -1211,6 +1239,40 @@ void DX9RENDER::MakePostProcess()
+           //################################################################################
+           bool DX9RENDER::DX9EndScene()
+           {
+          +    // Low-frequency counters distinguish a growing resource cache from ordinary frame load.
+          +    static uint32_t lastReport = SDL_GetTicks();
+          +    const uint32_t now = SDL_GetTicks();
+          +    if (now - lastReport >= 15000U)
+          +    {
+          +        lastReport = now;
+          +        uint64_t texBytes = 0, vbBytes = 0, ibBytes = 0;
+          +        uint32_t textures = 0, vertexBuffers = 0, indexBuffers = 0;
+          +        for (int32_t i = 0; i < MAX_STEXTURES; ++i)
+          +        {
+          +            if (Textures[i].ref > 0)
+          +            {
+          +                ++textures;
+          +                texBytes += Textures[i].dwSize;
+          +            }
+          +        }
+          +        for (int32_t i = 0; i < MAX_BUFFERS; ++i)
+          +        {
+          +            if (VertexBuffers[i].buff)
+          +            {
+          +                ++vertexBuffers;
+          +                vbBytes += VertexBuffers[i].size;
+          +            }
+          +            if (IndexBuffers[i].buff)
+          +            {
+          +                ++indexBuffers;
+          +                ibBytes += IndexBuffers[i].size;
+          +            }
+          +        }
+          +        spdlog::info("BNH V21 perf: FPS={} draws={} textures={} ({} MiB) VB={} ({} MiB) IB={} ({} MiB)",
+          +                     core.EngineFps(), dwNumDrawPrimitive, textures, texBytes / 1048576,
+          +                     vertexBuffers, vbBytes / 1048576, indexBuffers, ibBytes / 1048576);
+          +    }
+          +
+               if (bShowFps)
+               {
+                   Print(screen_size.x - 100, screen_size.y - 50, "FPS %d", core.EngineFps());
+          @@ -2586,8 +2648,12 @@ void DX9RENDER::LostRender()
+                   return;
+               }
+           
+          -    spdlog::info("BNH V14: releasing Direct3D resources for device reset");
+          +    spdlog::info("BNH V21: releasing Direct3D resources for device reset");
+          +    EndScene();
+          +    bInsideScene = false;
+           #ifdef _WIN32 // Effects
+          +    if (auto *editor = core.GetEditor())
+          +        editor->OnLostDevice();
+               effects_.onLostDevice();
+           #endif
+               InvokeEntitiesLostRender();
+          @@ -2755,14 +2821,24 @@ bool DX9RENDER::ResetDevice()
+               // Reset may modify its input parameters; retain the requested configuration
+               // across repeated attempts.
+               auto resetParameters = d3dpp;
+          -    if (CHECKD3DERR(d3d9->Reset(&resetParameters)))
+          +    // Preserve the valid original presentation settings, and log the exact failing configuration.
+          +    const HRESULT resetResult = d3d9->Reset(&resetParameters);
+          +    if (CHECKD3DERR(resetResult))
+          +    {
+          +        spdlog::warn("BNH V21 reset failed: hr={} windowed={} size={}x{} format={} msaa={} quality={}",
+          +                     static_cast<long>(resetResult), static_cast<int>(d3dpp.Windowed),
+          +                     d3dpp.BackBufferWidth, d3dpp.BackBufferHeight, static_cast<int>(d3dpp.BackBufferFormat),
+          +                     static_cast<int>(d3dpp.MultiSampleType), d3dpp.MultiSampleQuality);
+                   return false;
+          +    }
+           
+           #ifdef _WIN32 // Effects
+               effects_.onResetDevice();
+          +    if (auto *editor = core.GetEditor())
+          +        editor->OnResetDevice();
+           #endif
+               RestoreRender();
+          -    spdlog::info("BNH V14: Direct3D device restored successfully");
+          +    spdlog::info("BNH V21: Direct3D device restored successfully");
+           
+               return true;
+           }
+          @@ -2989,10 +3065,18 @@ int32_t DX9RENDER::ExtPrint(int32_t nFontNum, uint32_t foreColor, uint32_t backC
+               vsnprintf(Buff_4k, sizeof(Buff_4k), format, args);
+               va_end(args);
+           
+          -    IDirect3DSurface9 *pRenderTarget;
+          -    GetRenderTarget(&pRenderTarget);
+          -    D3DSURFACE_DESC dscrSurface;
+          -    pRenderTarget->GetDesc(&dscrSurface);
+          +    IDirect3DSurface9 *pRenderTarget = nullptr;
+          +    if (FAILED(GetRenderTarget(&pRenderTarget)) || !pRenderTarget)
+          +    {
+          +        S_RELEASE(pRenderTarget, 0);
+          +        return 0;
+          +    }
+          +    D3DSURFACE_DESC dscrSurface{};
+          +    if (FAILED(pRenderTarget->GetDesc(&dscrSurface)))
+          +    {
+          +        S_RELEASE(pRenderTarget, 0);
+          +        return 0;
+          +    }
+               const int32_t xs = dscrSurface.Width;
+               const int32_t ys = dscrSurface.Height;
+               pRenderTarget->Release();
+          @@ -3715,12 +3799,16 @@ HRESULT DX9RENDER::Release(IUnknown *pObject)
+           
+           HRESULT DX9RENDER::GetRenderTarget(IDirect3DSurface9 **ppRenderTarget)
+           {
+          -    return CHECKD3DERR(d3d9->GetRenderTarget(0, ppRenderTarget));
+          +    const HRESULT result = d3d9->GetRenderTarget(0, ppRenderTarget);
+          +    CHECKD3DERR(result);
+          +    return result;
+           }
+           
+           HRESULT DX9RENDER::GetDepthStencilSurface(IDirect3DSurface9 **ppZStencilSurface)
+           {
+          -    return CHECKD3DERR(d3d9->GetDepthStencilSurface(ppZStencilSurface));
+          +    const HRESULT result = d3d9->GetDepthStencilSurface(ppZStencilSurface);
+          +    CHECKD3DERR(result);
+          +    return result;
+           }
+           
+           HRESULT DX9RENDER::GetCubeMapSurface(IDirect3DCubeTexture9 *ppCubeTexture, D3DCUBEMAP_FACES FaceType, UINT Level,
+          @@ -3748,8 +3836,10 @@ HRESULT DX9RENDER::BeginScene()
+           {
+               if (!isInScene)
+               {
+          -        isInScene = true;
+          -        return CHECKD3DERR(d3d9->BeginScene());
+          +        const HRESULT result = d3d9->BeginScene();
+          +        CHECKD3DERR(result);
+          +        isInScene = SUCCEEDED(result);
+          +        return result;
+               }
+           
+               return D3D_OK;
+          @@ -3760,7 +3850,9 @@ HRESULT DX9RENDER::EndScene()
+               if (isInScene)
+               {
+                   isInScene = false;
+          -        return CHECKD3DERR(d3d9->EndScene());
+          +        const HRESULT result = d3d9->EndScene();
+          +        CHECKD3DERR(result);
+          +        return result;
+               }
+           
+               return D3D_OK;
+          @@ -3786,7 +3878,9 @@ HRESULT DX9RENDER::CreateCubeTexture(UINT EdgeLength, UINT Levels, uint32_t Usag
+           
+           HRESULT DX9RENDER::CreateOffscreenPlainSurface(UINT Width, UINT Height, D3DFORMAT Format, IDirect3DSurface9 **ppSurface)
+           {
+          -    return CHECKD3DERR(d3d9->CreateOffscreenPlainSurface(Width, Height, Format, D3DPOOL_SYSTEMMEM, ppSurface, NULL));
+          +    const HRESULT result = d3d9->CreateOffscreenPlainSurface(Width, Height, Format, D3DPOOL_SYSTEMMEM, ppSurface, nullptr);
+          +    CHECKD3DERR(result);
+          +    return result;
+               //~!~D3DERR_OUTOFVIDEOMEMORY
+               // GetAvailableTextureMem
+           }
+          @@ -3911,45 +4005,74 @@ HRESULT DX9RENDER::StretchRect(IDirect3DSurface9 *pSourceSurface, const RECT *pS
+           
+           HRESULT DX9RENDER::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSurface9 *pDestSurface)
+           {
+          -    D3DSURFACE_DESC desc;
+          -    if (CHECKD3DERR(pRenderTarget->GetDesc(&desc)))
+          -        return D3DERR_WRONGTEXTUREFORMAT;
+          +    if (!d3d9 || !pRenderTarget || !pDestSurface)
+          +        return D3DERR_INVALIDCALL;
+           
+          -    if (desc.MultiSampleType != D3DMULTISAMPLE_NONE)
+          +    D3DSURFACE_DESC src{}, dst{};
+          +    HRESULT hr = pRenderTarget->GetDesc(&src);
+          +    if (SUCCEEDED(hr))
+          +        hr = pDestSurface->GetDesc(&dst);
+          +    if (FAILED(hr))
+               {
+          -        IDirect3DSurface9 *pNonsampledSurface = nullptr;
+          +        CHECKD3DERR(hr);
+          +        return hr;
+          +    }
+           
+          -        if(CHECKD3DERR(d3d9->CreateRenderTarget(desc.Width, desc.Height, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE,
+          -                                             &pNonsampledSurface, nullptr)))
+          -        {
+          -            return D3DERR_WRONGTEXTUREFORMAT;
+          -        }
+          +    // StretchRect/MSAA resolve must happen outside a BeginScene/EndScene pair.
+          +    // Restore the caller's scene state on every exit after ending it.
+          +    const bool resumeScene = isInScene;
+          +    if (resumeScene)
+          +    {
+          +        hr = EndScene();
+          +        if (FAILED(hr))
+          +            return hr;
+          +    }
+           
+          -        if (CHECKD3DERR(pDestSurface->GetDesc(&desc)))
+          -        {
+          -            return D3DERR_WRONGTEXTUREFORMAT;
+          -        }
+          +    IDirect3DSurface9 *resolved = nullptr;
+          +    IDirect3DSurface9 *staging = nullptr;
+          +    IDirect3DSurface9 *source = pRenderTarget; // borrowed, no extra reference
+           
+          -        if (CHECKD3DERR(d3d9->StretchRect(pRenderTarget, nullptr, pNonsampledSurface, nullptr, D3DTEXF_NONE)))
+          -        {
+          -            return D3DERR_WRONGTEXTUREFORMAT;
+          -        }
+          +    if (src.MultiSampleType != D3DMULTISAMPLE_NONE)
+          +    {
+          +        hr = d3d9->CreateRenderTarget(src.Width, src.Height, src.Format, D3DMULTISAMPLE_NONE, 0, FALSE,
+          +                                      &resolved, nullptr);
+          +        if (SUCCEEDED(hr))
+          +            hr = d3d9->StretchRect(pRenderTarget, nullptr, resolved, nullptr, D3DTEXF_NONE);
+          +        source = resolved;
+          +    }
+           
+          -        bool error;
+          -        if (desc.Pool == D3DPOOL_SYSTEMMEM || desc.Pool == D3DPOOL_SCRATCH)
+          +    if (SUCCEEDED(hr))
+          +    {
+          +        // The native readback only accepts matching system-memory surfaces.
+          +        if (dst.Pool == D3DPOOL_SYSTEMMEM && dst.Width == src.Width &&
+          +            dst.Height == src.Height && dst.Format == src.Format)
+                   {
+          -            error = CHECKD3DERR(d3d9->GetRenderTargetData(pNonsampledSurface, pDestSurface));
+          +            hr = d3d9->GetRenderTargetData(source, pDestSurface);
+                   }
+                   else
+                   {
+          -            error = UpdateSurface(pNonsampledSurface, nullptr, 0, pDestSurface, nullptr);
+          +            // Copy via a real system-memory surface, then upload/convert to the
+          +            // managed texture used by Fader/InfoHandler. Works without MSAA too.
+          +            hr = d3d9->CreateOffscreenPlainSurface(src.Width, src.Height, src.Format, D3DPOOL_SYSTEMMEM,
+          +                                                   &staging, nullptr);
+          +            if (SUCCEEDED(hr))
+          +                hr = d3d9->GetRenderTargetData(source, staging);
+          +            if (SUCCEEDED(hr))
+          +                hr = D3DXLoadSurfaceFromSurface(pDestSurface, nullptr, nullptr, staging, nullptr, nullptr,
+          +                                                D3DX_DEFAULT, 0);
+                   }
+          -
+          -        pNonsampledSurface->Release();
+          -        return error ? D3DERR_WRONGTEXTUREFORMAT : D3D_OK;
+               }
+           
+          -    return CHECKD3DERR(d3d9->GetRenderTargetData(pRenderTarget, pDestSurface));
+          +    S_RELEASE(staging, 0);
+          +    S_RELEASE(resolved, 0);
+          +    if (resumeScene)
+          +    {
+          +        const HRESULT resumeResult = BeginScene();
+          +        if (SUCCEEDED(hr))
+          +            hr = resumeResult;
+          +    }
+          +    CHECKD3DERR(hr);
+          +    return hr;
+           }
+           
+           HRESULT DX9RENDER::SetVertexShader(IDirect3DVertexShader9 *pShader)
+          @@ -4615,9 +4738,17 @@ bool DX9RENDER::PopRenderTarget()
+           bool DX9RENDER::SetRenderTarget(IDirect3DCubeTexture9 *pRenderTarget, uint32_t FaceType, uint32_t dwLevel,
+                                           IDirect3DSurface9 *pZStencil)
+           {
+          -    IDirect3DSurface9 *pSurface;
+          -    return !CHECKD3DERR(pRenderTarget->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(FaceType), dwLevel, &pSurface)) &&
+          -           !CHECKD3DERR(SetRenderTarget(pSurface, pZStencil)) && Release(pSurface) == D3D_OK;
+          +    if (!pRenderTarget)
+          +        return false;
+          +    IDirect3DSurface9 *pSurface = nullptr;
+          +    if (CHECKD3DERR(pRenderTarget->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(FaceType), dwLevel, &pSurface)))
+          +    {
+          +        S_RELEASE(pSurface, 0);
+          +        return false;
+          +    }
+          +    const bool success = SetRenderTarget(pSurface, pZStencil) == D3D_OK;
+          +    S_RELEASE(pSurface, 0);
+          +    return success;
+           }
+           
+           void DX9RENDER::SetView(const CMatrix &mView)
+          @@ -4662,28 +4793,39 @@ IDirect3DBaseTexture9 *DX9RENDER::GetTextureFromID(int32_t nTextureID)
+           
+           bool DX9RENDER::GetRenderTargetAsTexture(IDirect3DTexture9 **tex)
+           {
+          -    Release(*tex);
+          -    IDirect3DSurface9 *renderTarget;
+          -    D3DSURFACE_DESC desc;
+          -
+          -    auto success = false;
+          -
+          -    if (GetRenderTarget(&renderTarget) == D3D_OK && renderTarget->GetDesc(&desc) == D3D_OK)
+          -    {
+          -        if (CreateTexture(desc.Width, desc.Height, 0, 0, desc.Format, D3DPOOL_DEFAULT, tex) == D3D_OK)
+          -        {
+          -            IDirect3DSurface9 *pTexSurface;
+          -            if ((*tex)->GetSurfaceLevel(0, &pTexSurface) == D3D_OK)
+          -            {
+          -                if (GetRenderTargetData(renderTarget, pTexSurface) == D3D_OK)
+          -                {
+          -                    success = true;
+          -                }
+          -                pTexSurface->Release();
+          -            }
+          -        }
+          +    if (!tex || !d3d9)
+          +        return false;
+          +    S_RELEASE((*tex), 0);
+          +
+          +    IDirect3DSurface9 *renderTarget = nullptr;
+          +    IDirect3DSurface9 *textureSurface = nullptr;
+          +    IDirect3DTexture9 *capture = nullptr;
+          +    D3DSURFACE_DESC desc{};
+          +    HRESULT hr = d3d9->GetRenderTarget(0, &renderTarget);
+          +    if (SUCCEEDED(hr))
+          +        hr = renderTarget->GetDesc(&desc);
+          +    // A one-level managed texture survives a D3D9 device reset.
+          +    if (SUCCEEDED(hr))
+          +        hr = d3d9->CreateTexture(desc.Width, desc.Height, 1, 0, desc.Format, D3DPOOL_MANAGED,
+          +                                 &capture, nullptr);
+          +    if (SUCCEEDED(hr))
+          +        hr = capture->GetSurfaceLevel(0, &textureSurface);
+          +    if (SUCCEEDED(hr))
+          +        hr = GetRenderTargetData(renderTarget, textureSurface);
+          +
+          +    // Every GetRenderTarget/GetSurfaceLevel adds a COM reference. The old
+          +    // implementation leaked renderTarget even on successful captures.
+          +    S_RELEASE(textureSurface, 0);
+          +    S_RELEASE(renderTarget, 0);
+          +    if (FAILED(hr))
+          +    {
+          +        S_RELEASE(capture, 0);
+          +        spdlog::warn("BNH V21 frame capture failed: hr={} size={}x{} msaa={}",
+          +                     static_cast<long>(hr), desc.Width, desc.Height, static_cast<int>(desc.MultiSampleType));
+          +        return false;
+               }
+           
+          -    return success;
+          +    *tex = capture;
+          +    return true;
+           }
+           
+          diff --git a/src/libs/sea/src/sea.cpp b/src/libs/sea/src/sea.cpp
+          index 86a4c68..c72b8db 100644
+          --- a/src/libs/sea/src/sea.cpp
+          +++ b/src/libs/sea/src/sea.cpp
+          @@ -2028,9 +2028,15 @@ void SEA::LostRender()
+               rs->Release(pEnvMap);
+               rs->Release(pSunRoadMap);
+               rs->Release(pRenderTargetBumpMap);
+          -
+               rs->Release(pZStencil);
+               rs->Release(pReflectionSurfaceDepth);
+          +    pReflection = nullptr;
+          +    pReflectionSunroad = nullptr;
+          +    pEnvMap = nullptr;
+          +    pSunRoadMap = nullptr;
+          +    pRenderTargetBumpMap = nullptr;
+          +    pZStencil = nullptr;
+          +    pReflectionSurfaceDepth = nullptr;
+           }
+           
+           void SEA::RestoreRender()
+          diff --git a/src/libs/shadow/src/shadow.cpp b/src/libs/shadow/src/shadow.cpp
+          index e7d463d..851ba6a 100644
+          --- a/src/libs/shadow/src/shadow.cpp
+          +++ b/src/libs/shadow/src/shadow.cpp
+          @@ -21,6 +21,7 @@ static const float farBlend = 16.0f;
+           
+           static const int32_t vbuff_size = 1024;
+           static int32_t refcount = 0;
+          +static bool sharedResourcesLost = false;
+           #define TEXTURE_SIZE 128
+           IDirect3DTexture9 *shTex = nullptr, *blurTex = nullptr;
+           IDirect3DVertexBuffer9 *vbuff;
+          @@ -33,12 +34,17 @@ Shadow::Shadow()
+           
+           Shadow::~Shadow()
+           {
+          -    refcount--;
+          +    if (refcount > 0)
+          +        --refcount;
+               if (refcount == 0)
+               {
+                   rs->Release(vbuff);
+                   rs->Release(shTex);
+                   rs->Release(blurTex);
+          +        vbuff = nullptr;
+          +        shTex = nullptr;
+          +        blurTex = nullptr;
+          +        sharedResourcesLost = false;
+               }
+           }
+           
+          @@ -524,18 +530,23 @@ uint64_t Shadow::ProcessMessage(MESSAGE &message)
+           
+           void Shadow::LostRender()
+           {
+          -    if (--refcount == 0)
+          +    if (!sharedResourcesLost)
+               {
+          +        sharedResourcesLost = true;
+                   rs->Release(shTex);
+                   rs->Release(blurTex);
+                   rs->Release(vbuff);
+          +        shTex = nullptr;
+          +        blurTex = nullptr;
+          +        vbuff = nullptr;
+               }
+           }
+           
+           void Shadow::RestoreRender()
+           {
+          -    if (refcount++ == 0)
+          +    if (sharedResourcesLost && refcount > 0)
+               {
+          +        sharedResourcesLost = false;
+                   rs->CreateTexture(TEXTURE_SIZE, TEXTURE_SIZE, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R5G6B5, D3DPOOL_DEFAULT, &shTex);
+                   if (shTex == nullptr)
+                       rs->CreateTexture(TEXTURE_SIZE, TEXTURE_SIZE, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT,
+          diff --git a/src/libs/xinterface/src/scr_shoter/scr_shoter.cpp b/src/libs/xinterface/src/scr_shoter/scr_shoter.cpp
+          index 53471f7..2c6b088 100644
+          --- a/src/libs/xinterface/src/scr_shoter/scr_shoter.cpp
+          +++ b/src/libs/xinterface/src/scr_shoter/scr_shoter.cpp
+          @@ -117,7 +117,8 @@ bool SCRSHOTER::MakeScreenShot()
+                   hr = rs->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, &pRenderTarg);
+               if (hr == D3D_OK)
+                   hr = rs->GetRenderTargetData(pOldRenderTarg, pRenderTarg);
+          -    pOldRenderTarg->Release();
+          +    if (pOldRenderTarg)
+          +        pOldRenderTarg->Release();
+           
+               // create a new screen shot
+               if (hr == D3D_OK)
+          @@ -125,6 +126,8 @@ bool SCRSHOTER::MakeScreenShot()
+                   textureIndex_ =
+                       rs->TextureCreate(SS_TEXTURE_WIDTH, SS_TEXTURE_HEIGHT, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED);
+                   texture_ = static_cast<IDirect3DTexture9 *>(rs->GetTextureFromID(textureIndex_));
+          +        if (!texture_)
+          +            hr = D3DERR_INVALIDCALL;
+               }
+           
+               // get a buffer for a copy of the rendering surface
+          @@ -165,7 +168,17 @@ bool SCRSHOTER::MakeScreenShot()
+                   texture_->UnlockRect(0);
+           
+               // Delete unnecessary screen copy
+          -    pRenderTarg->Release();
+          +    if (pRenderTarg)
+          +        pRenderTarg->Release();
+          +
+          +    if (hr != D3D_OK || !texture_)
+          +    {
+          +        if (textureIndex_ >= 0)
+          +            rs->TextureRelease(textureIndex_);
+          +        textureIndex_ = -1;
+          +        texture_ = nullptr;
+          +        return false;
+          +    }
+           
+               // Add a texture with a frame to the shot
+               const int nTextureID = rs->TextureCreate("interfaces\\EmptyBorder.tga");
+          diff --git a/src/libs/xinterface/src/texture_sequence/texture_sequence.cpp b/src/libs/xinterface/src/texture_sequence/texture_sequence.cpp
+          index df5e333..ee54fbb 100644
+          --- a/src/libs/xinterface/src/texture_sequence/texture_sequence.cpp
+          +++ b/src/libs/xinterface/src/texture_sequence/texture_sequence.cpp
+          @@ -215,9 +215,10 @@ void TextureSequence::Release()
+               }
+           }
+           
+          -void TextureSequence::LostRender() const
+          +void TextureSequence::LostRender()
+           {
+               m_pRS->Release(m_pTexture);
+          +    m_pTexture = nullptr;
+           }
+           
+           void TextureSequence::RestoreRender()
+          diff --git a/src/libs/xinterface/src/texture_sequence/texture_sequence.h b/src/libs/xinterface/src/texture_sequence/texture_sequence.h
+          index c498f17..e45d54a 100644
+          --- a/src/libs/xinterface/src/texture_sequence/texture_sequence.h
+          +++ b/src/libs/xinterface/src/texture_sequence/texture_sequence.h
+          @@ -33,7 +33,7 @@ class TextureSequence : public CVideoTexture
+               IDirect3DTexture9 *Initialize(VDX9RENDER *pRS, const char *cTSfileName, bool bCicled) override;
+               bool FrameUpdate() override;
+               void Release() override;
+          -    void LostRender() const;
+          +    void LostRender();
+               void RestoreRender();
+           
+               void ProcessStage(Stage stage, uint32_t delta) override
+          STORM_V21_PATCH
+          git apply --check "$RUNNER_TEMP/stability-v21.patch"
+          git apply "$RUNNER_TEMP/stability-v21.patch"
+
+      - name: Fernglas-Symbole vergroessern V22
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/spyglass-icons-v22.patch" <<'STORM_SPYGLASS_ICONS_V22_PATCH'
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          @@ -180,6 +180,8 @@
+               m_txtSailTo.LoadFromAttr(rs, GetAttr("text.sailto"), "6.3", 590, 610); // boal
+               m_txtShipCrew.LoadFromAttr(rs, GetAttr("text.crew"), "", 144, 700);
+           
+          +    EnlargeInfoDisplay();
+          +
+               FillUVArrayFromAttributes(m_aNationUV, GetAttr("nationuvarray"));
+               FillUVArrayFromAttributes(m_aChargeUV, GetAttr("chargeuvarray"));
+               FillUVArrayFromAttributes(m_aSailUV, GetAttr("sailuvarray"));
+          @@ -188,6 +190,88 @@
+               rs->GetCamera(pos, ang, m_Camera.fOldPerspective);
+           
+               return true;
+          +}
+          +
+          +void ISPYGLASS::EnlargeInfoDisplay()
+          +{
+          +    // Scale only the HUD, never the lens. Keep the existing script-supplied
+          +    // layout anchors and texture UVs; this is done once at initialization.
+          +    D3DVIEWPORT9 viewport{};
+          +    rs->GetViewport(&viewport);
+          +    // Avoid squeezing the original row of nine icons on very small screens.
+          +    const float scale = viewport.Width ? std::clamp(viewport.Width / 960.f, 1.f, 1.3f) : 1.3f;
+          +    if (scale <= 1.f)
+          +        return;
+          +
+          +    const auto resize = [scale](ImageParam &image, int32_t anchorX, int32_t anchorY) {
+          +        const auto sx = [scale, anchorX](int32_t x) {
+          +            return anchorX + static_cast<int32_t>(std::lround((x - anchorX) * scale));
+          +        };
+          +        const auto sy = [scale, anchorY](int32_t y) {
+          +            return anchorY + static_cast<int32_t>(std::lround((y - anchorY) * scale));
+          +        };
+          +        auto &r = image.rPos;
+          +        r.left = sx(r.left);
+          +        r.right = sx(r.right);
+          +        r.top = sy(r.top);
+          +        r.bottom = sy(r.bottom);
+          +        if (image.pImage)
+          +            image.pImage->SetPosition(r.left, r.top, r.right, r.bottom);
+          +    };
+          +    const auto move = [](ImageParam &image, int32_t dx, int32_t dy) {
+          +        auto &r = image.rPos;
+          +        r.left += dx;
+          +        r.right += dx;
+          +        r.top += dy;
+          +        r.bottom += dy;
+          +        if (image.pImage)
+          +            image.pImage->SetPosition(r.left, r.top, r.right, r.bottom);
+          +    };
+          +    const auto textHeight = [this](const TextParam &label) {
+          +        return std::max(1, static_cast<int32_t>(std::ceil(rs->CharHeight(label.nFontID) * label.fScale)));
+          +    };
+          +
+          +    // Keep portrait and every component of its frame together. The V20
+          +    // health bars already use m_ShipImage.rPos, so they scale with it.
+          +    const RECT ship = m_ShipImage.rPos;
+          +    for (auto *image : {&m_ShipImage, &m_ShipBack, &m_ShipHP, &m_ShipSP, &m_Class})
+          +        resize(*image, ship.left, ship.bottom);
+          +    const int32_t deltaWidth = m_ShipImage.rPos.right - ship.right;
+          +    m_txtShipType.pos.x += deltaWidth;
+          +    m_txtShipName.pos.x += deltaWidth;
+          +    m_txtShipCrew.pos.x = (m_ShipImage.rPos.left + m_ShipImage.rPos.right) / 2;
+          +    // Keep the text lines distinct, and the flag just above them.
+          +    m_txtShipType.pos.y = std::min(m_txtShipType.pos.y, m_txtShipName.pos.y - textHeight(m_txtShipType) - 2);
+          +    resize(m_Nation, m_Nation.rPos.left, m_Nation.rPos.bottom);
+          +    move(m_Nation, deltaWidth, std::min<int32_t>(0, m_txtShipType.pos.y - 4 - m_Nation.rPos.bottom));
+          +
+          +    // The right-hand portrait grows left/up, not off the right edge.
+          +    const RECT captain = m_CaptainFace.rPos;
+          +    resize(m_CaptainFace, captain.right, captain.bottom);
+          +    resize(m_CaptainBack, captain.right, captain.bottom);
+          +    m_TextCaptainName.pos.y = std::min(m_TextCaptainName.pos.y,
+          +        static_cast<int32_t>(m_CaptainFace.rPos.top) - textHeight(m_TextCaptainName) - 4);
+          +
+          +    // Preserve each metric's horizontal centre and lower edge. Use measured
+          +    // font height to keep the value above its enlarged icon, not over it.
+          +    const auto metric = [&](ImageParam &image, TextParam *label) {
+          +        const int32_t cx = (image.rPos.left + image.rPos.right) / 2;
+          +        resize(image, cx, image.rPos.bottom);
+          +        if (label)
+          +        {
+          +            label->pos.x = cx;
+          +            label->pos.y = std::min(label->pos.y, static_cast<int32_t>(image.rPos.top) - textHeight(*label) - 4);
+          +        }
+          +    };
+          +    metric(m_Cannon, &m_txtCannons);
+          +    metric(m_Sail, &m_txtShipSpeed);
+          +    metric(m_Charge, nullptr);
+          +    metric(m_SailTo, &m_txtSailTo);
+          +    metric(m_ImgCaptainFencing, &m_TextCaptainFencing);
+          +    metric(m_ImgCaptainCannon, &m_TextCaptainCannon);
+          +    metric(m_ImgCaptainAccuracy, &m_TextCaptainAccuracy);
+          +    metric(m_ImgCaptainNavigation, &m_TextCaptainNavigation);
+          +    metric(m_ImgCaptainBoarding, &m_TextCaptainBoarding);
+           }
+           
+           void ISPYGLASS::Execute(uint32_t delta_time)
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.h
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.h
+          @@ -178,6 +178,7 @@
+               void TurnOnTelescope(bool bTurnOn);
+               void SetShipInfo(int32_t nCharIndex);
+               void DrawTargetStatusBars() const;
+          +    void EnlargeInfoDisplay();
+               void FindNewTargetShip();
+               void TurnOnSpyGlassCamera();
+               void ChangeTelescopeType(const char *pcTextureName, float fZoomScale, float fActivateTime, float fUpdateTime);
+          STORM_SPYGLASS_ICONS_V22_PATCH
+          git apply --check "$RUNNER_TEMP/spyglass-icons-v22.patch"
+          git apply "$RUNNER_TEMP/spyglass-icons-v22.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -2739,6 +3520,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v20-Windows-x64
+          name: BNH-Schusssektoren-v22-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

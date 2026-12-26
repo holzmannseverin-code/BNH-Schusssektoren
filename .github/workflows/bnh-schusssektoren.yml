@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V26 - Rote Inselnamen
+name: BNH Schusssektoren V30 - Fernrohr Kapitaenswerte und Kanonensymbole
 
 on:
   workflow_dispatch:
@@ -3862,6 +3862,1015 @@ jobs:
           git apply --check "$RUNNER_TEMP/red-island-names-v26.patch"
           git apply "$RUNNER_TEMP/red-island-names-v26.patch"
 
+      - name: Doppelt grosse rote Inselnamen V27
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/large-island-names-v27.patch" <<'STORM_LARGE_ISLAND_NAMES_V27_PATCH'
+          --- a/src/libs/worldmap/src/wdm_islands.cpp
+          +++ b/src/libs/worldmap/src/wdm_islands.cpp
+          @@ -441,10 +441,11 @@
+                   const char *type = a->GetAttribute("type");
+                   labels[index].isTown = type && storm::iEquals(std::string_view(type), std::string_view("Town"));
+                   labels[index].isIsland = type && storm::iEquals(std::string_view(type), std::string_view("Island"));
+          -        // Line Sizes
+          +        // Match the projected label bounds to the doubled island-name size.
+          +        const float labelScale = labels[index].isIsland ? 2.f : 1.f;
+                   const float textWidth =
+          -            static_cast<float>(wdmObjects->rs->StringWidth((char *)labels[index].text.c_str(), labels[index].font));
+          -        float textHeight = static_cast<float>(wdmObjects->rs->CharHeight(labels[index].font));
+          +            static_cast<float>(wdmObjects->rs->StringWidth(labels[index].text.c_str(), labels[index].font, labelScale));
+          +        float textHeight = static_cast<float>(wdmObjects->rs->CharHeight(labels[index].font)) * labelScale;
+                   // Label dimensions
+                   const float labelWidth = textWidth + (labels[index].icon >= 0 ? icons.w + 4.0f : 0.0f);
+                   const float labelHeight = labels[index].icon >= 0 ? std::max(textHeight, icons.h) : textHeight;
+          @@ -757,9 +758,9 @@
+                   else if (label.isIsland)
+                   {
+                       // Light red and a dark text shadow distinguish island names.
+          -            // Keep the original label placement, size and visibility.
+          +            // Double only the island-name font; keep color and visibility.
+                       const uint32_t red = (color & 0xff000000u) | 0x00ff7070u;
+          -            rs->ExtPrint(label.font, red, 0, PR_ALIGN_LEFT, true, 1.f, 0, 0,
+          +            rs->ExtPrint(label.font, red, 0, PR_ALIGN_LEFT, true, 2.f, 0, 0,
+                                    static_cast<int32_t>(label.l + label.textX), static_cast<int32_t>(label.t + label.textY),
+                                    "%s", label.text.c_str());
+                   }
+          STORM_LARGE_ISLAND_NAMES_V27_PATCH
+          git apply --check "$RUNNER_TEMP/large-island-names-v27.patch"
+          git apply "$RUNNER_TEMP/large-island-names-v27.patch"
+
+      - name: Einheitliche Hafen- und Schiffsflaggen und groessere Inselnamen V28
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/unified-flags-large-islands-v28.patch" <<'STORM_UNIFIED_FLAGS_LARGE_ISLANDS_V28_PATCH'
+          --- a/src/libs/worldmap/src/wdm_islands.cpp
+          +++ b/src/libs/worldmap/src/wdm_islands.cpp
+          @@ -441,8 +441,8 @@
+                   const char *type = a->GetAttribute("type");
+                   labels[index].isTown = type && storm::iEquals(std::string_view(type), std::string_view("Town"));
+                   labels[index].isIsland = type && storm::iEquals(std::string_view(type), std::string_view("Island"));
+          -        // Match the projected label bounds to the doubled island-name size.
+          -        const float labelScale = labels[index].isIsland ? 2.f : 1.f;
+          +        // Match the projected label bounds to the larger island-name size.
+          +        const float labelScale = labels[index].isIsland ? 2.5f : 1.f;
+                   const float textWidth =
+                       static_cast<float>(wdmObjects->rs->StringWidth(labels[index].text.c_str(), labels[index].font, labelScale));
+                   float textHeight = static_cast<float>(wdmObjects->rs->CharHeight(labels[index].font)) * labelScale;
+          @@ -758,73 +758,51 @@
+                   else if (label.isIsland)
+                   {
+                       // Light red and a dark text shadow distinguish island names.
+          -            // Double only the island-name font; keep color and visibility.
+          +            // Enlarge only the island-name font to 250%; keep color and visibility.
+                       const uint32_t red = (color & 0xff000000u) | 0x00ff7070u;
+          -            rs->ExtPrint(label.font, red, 0, PR_ALIGN_LEFT, true, 2.f, 0, 0,
+          +            rs->ExtPrint(label.font, red, 0, PR_ALIGN_LEFT, true, 2.5f, 0, 0,
+                                    static_cast<int32_t>(label.l + label.textX), static_cast<int32_t>(label.t + label.textY),
+                                    "%s", label.text.c_str());
+                   }
+                   else
+                       rs->Print(label.font, color, static_cast<int32_t>(label.l + label.textX),
+                                 static_cast<int32_t>(label.t + label.textY), "%s", label.text.c_str());
+          -        // Draw a picture
+          -        if (label.icon < 0)
+          -            continue;
+          -        rs->TextureSet(0, icons.texture);
+          -        rs->TextureSet(1, icons.texture);
+          -        rs->SetRenderState(D3DRS_TEXTUREFACTOR, static_cast<uint32_t>(icons.blend));
+          -        // Filling the vertices
+          -        static struct
+          -        {
+          -            float x, y, z, rhw;
+          -            uint32_t c;
+          -            float tu1, tv1;
+          -            float tu2, tv2;
+          -        } drawbuf[4];
+          -        // 0
+          -        drawbuf[0].x = label.l + label.iconX;
+          -        drawbuf[0].y = label.t + label.iconY;
+          -        drawbuf[0].z = 0.0f;
+          -        drawbuf[0].rhw = 0.5f;
+          -        drawbuf[0].c = color;
+          -        drawbuf[0].tu1 = icons.f[0];
+          -        drawbuf[0].tv1 = label.icon * icons.v;
+          -        drawbuf[0].tu2 = icons.f[1];
+          -        drawbuf[0].tv2 = drawbuf[0].tv1;
+          -        // 1
+          -        drawbuf[1].x = drawbuf[0].x;
+          -        drawbuf[1].y = drawbuf[0].y + icons.h;
+          -        drawbuf[1].z = 0.0f;
+          -        drawbuf[1].rhw = 0.5f;
+          -        drawbuf[1].c = color;
+          -        drawbuf[1].tu1 = drawbuf[0].tu1;
+          -        drawbuf[1].tv1 = drawbuf[0].tv1 + icons.v;
+          -        drawbuf[1].tu2 = drawbuf[0].tu2;
+          -        drawbuf[1].tv2 = drawbuf[1].tv1;
+          -        // 2
+          -        drawbuf[2].x = drawbuf[0].x + icons.w;
+          -        drawbuf[2].y = drawbuf[0].y;
+          -        drawbuf[2].z = 0.0f;
+          -        drawbuf[2].rhw = 0.5f;
+          -        drawbuf[2].c = color;
+          -        drawbuf[2].tu1 = drawbuf[0].tu1 + icons.u;
+          -        drawbuf[2].tv1 = drawbuf[0].tv1;
+          -        drawbuf[2].tu2 = drawbuf[0].tu2 + icons.u;
+          -        drawbuf[2].tv2 = drawbuf[2].tv1;
+          -        // 3
+          -        drawbuf[3].x = drawbuf[0].x + icons.w;
+          -        drawbuf[3].y = drawbuf[0].y + icons.h;
+          -        drawbuf[3].z = 0.0f;
+          -        drawbuf[3].rhw = 0.5f;
+          -        drawbuf[3].c = color;
+          -        drawbuf[3].tu1 = drawbuf[2].tu1;
+          -        drawbuf[3].tv1 = drawbuf[0].tv1 + icons.v;
+          -        drawbuf[3].tu2 = drawbuf[2].tu2;
+          -        drawbuf[3].tv2 = drawbuf[3].tv1;
+          -        // draw the result
+          -        rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX2, 2, drawbuf,
+          -                            sizeof(drawbuf[0]), "WdmDrawLabelIcon");
+          -    }
+          +        // Draw a picture using the same flag renderer as ships.
+          +        DrawNationFlag(rs, label.icon, label.l + label.iconX, label.t + label.iconY,
+          +                       icons.w, icons.h, color);
+          +    }
+          +}
+          +
+          +bool WdmIslands::HasNationFlag(int32_t icon) const
+          +{
+          +    return icons.texture >= 0 && icons.frames > 0 && icon >= 0 &&
+          +           static_cast<uint32_t>(icon) < icons.num && icons.u > 0.f && icons.v > 0.f;
+          +}
+          +
+          +void WdmIslands::DrawNationFlag(VDX9RENDER *rs, int32_t icon, float x, float y,
+          +                               float width, float height, uint32_t color) const
+          +{
+          +    if (!rs || !HasNationFlag(icon) || width <= 0.f || height <= 0.f)
+          +        return;
+          +    rs->TextureSet(0, icons.texture);
+          +    rs->TextureSet(1, icons.texture);
+          +    rs->SetRenderState(D3DRS_TEXTUREFACTOR, static_cast<uint32_t>(icons.blend));
+          +    const float topV = icon * icons.v, bottomV = topV + icons.v;
+          +    const float leftU = icons.f[0], nextU = icons.f[1];
+          +    struct Vertex
+          +    {
+          +        float x, y, z, rhw;
+          +        uint32_t color;
+          +        float tu1, tv1, tu2, tv2;
+          +    };
+          +    const Vertex vertices[4] = {
+          +        {x,         y,          0.f, 0.5f, color, leftU,           topV,    nextU,           topV},
+          +        {x,         y + height, 0.f, 0.5f, color, leftU,           bottomV, nextU,           bottomV},
+          +        {x + width, y,          0.f, 0.5f, color, leftU + icons.u, topV,    nextU + icons.u, topV},
+          +        {x + width, y + height, 0.f, 0.5f, color, leftU + icons.u, bottomV, nextU + icons.u, bottomV}
+          +    };
+          +    rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX2, 2,
+          +                        vertices, sizeof(Vertex), "WdmDrawLabelIcon");
+           }
+           
+           // Find the direction to arrive at a given destination from the current
+          --- a/src/libs/worldmap/src/wdm_islands.h
+          +++ b/src/libs/worldmap/src/wdm_islands.h
+          @@ -120,6 +120,11 @@
+               void Update(float dltTime) override;
+               void LRender(VDX9RENDER *rs) override;
+           
+          +    // Share the period-specific, animated harbor flag atlas with ship markers.
+          +    bool HasNationFlag(int32_t icon) const;
+          +    void DrawNationFlag(VDX9RENDER *rs, int32_t icon, float x, float y,
+          +                        float width, float height, uint32_t color) const;
+          +
+               // --------------------------------------------------------------------------------------------
+               // Encapsulation
+               // --------------------------------------------------------------------------------------------
+          --- a/src/libs/worldmap/src/world_map.cpp
+          +++ b/src/libs/worldmap/src/world_map.cpp
+          @@ -55,30 +55,24 @@
+               {
+                   const char *model;
+                   const char *code;
+          -        const char *texture;
+          -        int atlasCell;
+          -        bool mirrored;
+          -        int32_t textureId = -1;
+          +        int32_t nationIcon = -1;
+                   int32_t relation = 0; // 0 = unavailable; 1 friend, 2 neutral, 3 enemy
+               };
+           
+          -    // The supplied WorldMapEnsigns atlas has five populated cells, in this
+          -    // order: Netherlands, England, France, Spain, pirates. The other nations
+          -    // have their own installed world-map flag textures.
+          -    static constexpr const char *ensigns = "WorldMap\\Interfaces\\WorldMapEnsigns.tga";
+          +    // Match the visible ship model to the active nation. Use that nation's
+          +    // own flag row from the exact world-map atlas used for harbor labels.
+               Flag flags[9] = {
+          -        {"dutch",      "NED", ensigns, 0, false},
+          -        {"british",    "ENG", ensigns, 1, false},
+          -        {"french",     "FRA", ensigns, 2, false},
+          -        {"spanish",    "ESP", ensigns, 3, false},
+          -        {"pirates",    "PIR", ensigns, 4, false},
+          -        {"portuguese", "POR", "WorldMap\\geometry\\flagpor.tga", -1, false},
+          -        {"swedish",    "SWE", "WorldMap\\geometry\\flagswe.tga", -1, false},
+          -        {"american",   "USA", "WorldMap\\geometry\\flaguss.tga", -1, true},
+          -        {"napoleonic", "FRA", "WorldMap\\geometry\\flagnap.tga", -1, true},
+          +        {"dutch", "NED"},
+          +        {"british", "ENG"},
+          +        {"french", "FRA"},
+          +        {"spanish", "ESP"},
+          +        {"pirates", "PIR"},
+          +        {"portuguese", "POR"},
+          +        {"swedish", "SWE"},
+          +        {"american", "USA"},
+          +        {"napoleonic", "FRA"},
+               };
+           
+          -    VDX9RENDER *renderer;
+               bool enabled = true;
+               bool showCodes = true;
+               float size = 28.0f;
+          @@ -96,7 +90,10 @@
+                       return;
+                   nextRelationRefresh = now + std::chrono::milliseconds(500);
+                   for (auto &flag : flags)
+          +        {
+                       flag.relation = 0;
+          +            flag.nationIcon = -1;
+          +        }
+                   auto *countVar = static_cast<VDATA *>(core.GetScriptVariable("NATIONS_QUANTITY"));
+                   auto *nations = static_cast<VDATA *>(core.GetScriptVariable("Nations"));
+                   auto *matrix = static_cast<VDATA *>(core.GetScriptVariable("NationsRelations"));
+          @@ -104,20 +101,20 @@
+                   auto *indexVar = static_cast<VDATA *>(core.GetScriptVariable("nMainCharacterIndex"));
+                   int32_t count = 0, index = -1;
+                   if (!countVar || !countVar->Get(count) || count <= 0 || count > 32 ||
+          -            !nations || !nations->IsArray() || static_cast<uint32_t>(count) > nations->GetElementsNum() ||
+          -            !characters || !characters->IsArray() || !indexVar || !indexVar->Get(index) ||
+          -            index < 0 || static_cast<uint32_t>(index) >= characters->GetElementsNum())
+          +            !nations || !nations->IsArray() || static_cast<uint32_t>(count) > nations->GetElementsNum())
+                       return;
+          -        const auto *player = characters->GetAClass(index);
+          -        if (!player || !player->GetAttribute("nation"))
+          -            return;
+          -        const auto playerNation = static_cast<int32_t>(player->GetAttributeAsDword("nation", -2));
+          -        if (playerNation < -1 || playerNation >= count)
+          -            return;
+          -        if (playerNation >= 0 && (!matrix || !matrix->IsArray() ||
+          -            matrix->GetElementsNum() < static_cast<uint32_t>(count * count)))
+          -            return;
+          -        const auto *personal = player->GetAttributeClass("nations");
+          +
+          +        // Flags are independent of whether the current diplomatic data is ready.
+          +        const ATTRIBUTES *player = nullptr;
+          +        if (characters && characters->IsArray() && indexVar && indexVar->Get(index) &&
+          +            index >= 0 && static_cast<uint32_t>(index) < characters->GetElementsNum())
+          +            player = characters->GetAClass(index);
+          +        const auto playerNation = player && player->GetAttribute("nation") ?
+          +            static_cast<int32_t>(player->GetAttributeAsDword("nation", -2)) : -2;
+          +        const bool useMatrix = playerNation >= 0 && playerNation < count &&
+          +            matrix && matrix->IsArray() && matrix->GetElementsNum() >= static_cast<uint32_t>(count * count);
+          +        const auto *personal = player ? player->GetAttributeClass("nations") : nullptr;
+          +
+                   for (int32_t i = 0; i < count; ++i)
+                   {
+                       const auto *nation = nations->GetAClass(i);
+          @@ -126,26 +123,29 @@
+                       const char *model = nation->GetAttribute("worldMapShip");
+                       if (!model || !*model)
+                           continue;
+          +            // Same nation-to-row mapping as BNH's GetFlagIndex / wdmTownFlag.
+          +            const auto nationIcon = static_cast<int32_t>(nation->GetAttributeAsDword("FlagIdx", i));
+                       int32_t relation = 0;
+          -            if (playerNation >= 0)
+          +            if (useMatrix)
+                       {
+                           if (!matrix->Get(relation, static_cast<uint32_t>(playerNation * count + i)))
+          -                    continue;
+          -            }
+          -            else
+          +                    relation = 0;
+          +            }
+          +            else if (playerNation == -1)
+                       {
+                           const auto key = std::to_string(i);
+                           const auto *entry = personal ? personal->GetAttributeClass(key.c_str()) : nullptr;
+                           const float points = entry ? entry->GetAttributeAsFloat("Relation", -30.0f) : -30.0f;
+          -                if (!std::isfinite(points))
+          +                if (std::isfinite(points))
+          +                    relation = points <= -60.0f ? 3 : (points < 0.0f ? 2 : 1);
+          +            }
+          +            for (auto &flag : flags)
+          +            {
+          +                if (!storm::iEquals(std::string_view(flag.model), std::string_view(model)))
+                               continue;
+          -                relation = points <= -60.0f ? 3 : (points < 0.0f ? 2 : 1);
+          -            }
+          -            if (relation < 1 || relation > 3)
+          -                continue;
+          -            for (auto &flag : flags)
+          -                if (storm::iEquals(std::string_view(flag.model), std::string_view(model)))
+          -                    flag.relation = relation;
+          +                flag.nationIcon = nationIcon;
+          +                flag.relation = (relation >= 1 && relation <= 3) ? relation : 0;
+          +            }
+                   }
+               }
+           
+          @@ -185,7 +185,7 @@
+               }
+           
+             public:
+          -    explicit BnhNationMarkers(VDX9RENDER *rs) : renderer(rs)
+          +    BnhNationMarkers()
+               {
+                   if (const auto ini = fio->OpenIniFile(core.EngineIniFileName()))
+                   {
+          @@ -193,19 +193,8 @@
+                       showCodes = ini->GetInt("worldmap_nations", "labels", 1) != 0;
+                       size = static_cast<float>(std::clamp(ini->GetInt("worldmap_nations", "flag_size", 28), 12, 64));
+                   }
+          -        if (!enabled)
+          -            return;
+          -        // The renderer reference counts shared textures; balance every
+          -        // successful TextureCreate when the world map is closed.
+          -        for (auto &flag : flags)
+          -            flag.textureId = renderer->TextureCreate(flag.texture);
+          -    }
+          -
+          -    ~BnhNationMarkers() override
+          -    {
+          -        for (const auto &flag : flags)
+          -            if (flag.textureId >= 0)
+          -                renderer->TextureRelease(flag.textureId);
+          +        // The flag atlas belongs to WdmIslands. No separate texture allocation
+          +        // or release is needed for ship markers.
+               }
+           
+               void LRender(VDX9RENDER *rs) override
+          @@ -241,7 +230,8 @@
+                       if (found == std::end(flags))
+                           continue;
+                       const Flag &flag = *found;
+          -            const bool drawFlag = flag.textureId >= 0;
+          +            const bool drawFlag = wdmObjects->islands &&
+          +                wdmObjects->islands->HasNationFlag(flag.nationIcon);
+                       const bool drawCode = fontHeight > 0 && (showCodes || !drawFlag);
+                       if (!drawFlag && !drawCode)
+                           continue;
+          @@ -255,10 +245,8 @@
+                           projected.rhw <= 0.0f || projected.z < 0.0f || projected.z > 1.0f)
+                           continue;
+           
+          -            // Compact label: square heraldic tile or rectangular flag,
+          -            // followed by a high-contrast, shadowed three-letter code.
+          -            const float iconWidth = drawFlag ? flagHeight * (flag.atlasCell >= 0 ? 1.0f : 1.6f) : 0.0f;
+          -            const float iconHeight = flag.atlasCell >= 0 ? flagHeight : iconWidth * 0.5f;
+          +            // Same square flag tile as the towns, followed by the nation code.
+          +            const float iconWidth = drawFlag ? flagHeight : 0.0f;
+                       const float textWidth = drawCode ? static_cast<float>(rs->StringWidth(
+                           std::string_view(flag.code), FONT_DEFAULT, textScale)) : 0.0f;
+                       const float gap = drawFlag && drawCode ? 4.0f * screenScale : 0.0f;
+          @@ -277,27 +265,8 @@
+                       const float px = x + static_cast<float>(vp.X);
+                       const float py = y + static_cast<float>(vp.Y);
+                       if (drawFlag)
+          -            {
+          -                Vertex vertices[6]{};
+          -                FillRectCoord(vertices, px, py + (flagHeight - iconHeight) * 0.5f,
+          -                              iconWidth, iconHeight);
+          -                if (flag.atlasCell >= 0)
+          -                {
+          -                    // Inset half a texel to prevent neighbouring atlas cells bleeding in.
+          -                    constexpr float halfU = 0.5f / 512.0f;
+          -                    constexpr float halfV = 0.5f / 64.0f;
+          -                    FillRectUV(vertices, flag.atlasCell / 8.0f + halfU, halfV,
+          -                               1.0f / 8.0f - 2.0f * halfU, 1.0f - 2.0f * halfV);
+          -                }
+          -                else
+          -                {
+          -                    FillRectUV(vertices, flag.mirrored ? 1.0f : 0.0f, 0.0f,
+          -                               flag.mirrored ? -1.0f : 1.0f, 1.0f);
+          -                }
+          -                FillRectColor(vertices, color);
+          -                rs->TextureSet(0, flag.textureId);
+          -                DrawRects(vertices, 1, "WdmDrawMapBlend");
+          -            }
+          +                wdmObjects->islands->DrawNationFlag(rs, flag.nationIcon, px, py,
+          +                                                    iconWidth, flagHeight, color);
+                       if (drawCode)
+                           rs->ExtPrint(FONT_DEFAULT, color, 0, PR_ALIGN_LEFT, true, textScale, 0, 0,
+                                        static_cast<int32_t>(px + iconWidth + gap),
+          @@ -409,7 +378,7 @@
+               // create clouds
+               AddLObject(AddObject(new WdmClouds()), 10000);
+               // After clouds, before the normal world-map HUD and compass.
+          -    AddLObject(AddObject(new BnhNationMarkers(rs)), 10001);
+          +    AddLObject(AddObject(new BnhNationMarkers()), 10001);
+               rs->ProgressView();
+               // Create a camera
+               camera = new WdmCameraStdCtrl();
+          STORM_UNIFIED_FLAGS_LARGE_ISLANDS_V28_PATCH
+          git apply --check "$RUNNER_TEMP/unified-flags-large-islands-v28.patch"
+          git apply "$RUNNER_TEMP/unified-flags-large-islands-v28.patch"
+
+      - name: Fernrohr Schiffssymbole und Prozentwerte V29
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/spyglass-status-icons-v29.patch" <<'STORM_SPYGLASS_STATUS_ICONS_V29_PATCH'
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.h
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.h
+          @@ -177,7 +177,10 @@
+               ATTRIBUTES *GetAttr(const char *pcAttrName) const;
+               void TurnOnTelescope(bool bTurnOn);
+               void SetShipInfo(int32_t nCharIndex);
+          -    void DrawTargetStatusBars() const;
+          +    bool DrawTargetStatus() const;
+          +    bool HasTargetStatusLayout() const;
+          +    int32_t m_nStatusTexture = -1;
+          +    int32_t m_nReportedCannons = -1;
+               void DrawTargetClass() const;
+               int32_t m_nDisplayedShipClass = -1;
+               void EnlargeInfoDisplay();
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          @@ -181,6 +181,10 @@
+               m_txtShipCrew.LoadFromAttr(rs, GetAttr("text.crew"), "", 144, 700);
+           
+               EnlargeInfoDisplay();
+          +
+          +    // Existing BNH ship-menu atlas: Hull, Sails, Cannons, Crew.
+          +    // Allocate once, not every frame; no resource replacement required.
+          +    m_nStatusTexture = rs->TextureCreate("interfaces\\ship_status.tga");
+           
+               FillUVArrayFromAttributes(m_aNationUV, GetAttr("nationuvarray"));
+               FillUVArrayFromAttributes(m_aChargeUV, GetAttr("chargeuvarray"));
+          @@ -316,14 +320,16 @@
+           
+                   if (m_bIsPresentShipInfo)
+                   {
+          -            DrawTargetStatusBars();
+          +            const bool statusDrawn = DrawTargetStatus();
+                       DrawTargetClass();
+                       m_txtShipType.Print();
+                       m_txtShipName.Print();
+          -            m_txtCannons.Print();
+          +            if (!statusDrawn)
+          +                m_txtCannons.Print();
+                       m_txtShipSpeed.Print();
+                       m_txtSailTo.Print(); // boal
+          -            m_txtShipCrew.Print();
+          +            if (!statusDrawn)
+          +                m_txtShipCrew.Print();
+           
+                       m_TextCaptainName.Print();
+                       m_TextCaptainFencing.Print();
+          @@ -418,6 +424,12 @@
+           void ISPYGLASS::Release()
+           {
+               TurnOnTelescope(false);
+          +
+          +    if (rs && m_nStatusTexture >= 0)
+          +    {
+          +        rs->TextureRelease(m_nStatusTexture);
+          +        m_nStatusTexture = -1;
+          +    }
+           
+               m_Lens.Release();
+               m_ShipImage.Release();
+          @@ -499,6 +511,7 @@
+               // if( m_nInfoCharacterIndex == nCharIndex ) return;
+               m_nInfoCharacterIndex = nCharIndex;
+               m_nDisplayedShipClass = -1;
+          +    m_nReportedCannons = -1;
+               if (m_nInfoCharacterIndex < 0)
+                   m_bIsPresentShipInfo = false;
+               else
+          @@ -510,8 +523,8 @@
+               {
+                   m_ShipImage.pImage->SetColor(m_ShipImage.dwColor);
+                   m_ShipBack.pImage->SetColor(m_ShipBack.dwColor);
+          -        // A ship gets the three new horizontal bars. Forts retain their
+          -        // original status display (they have no normal ship crew/sail stats).
+          +        // A ship gets a live status panel above its class. Forts retain
+          +        // their original display (they have no normal ship crew/sail stats).
+                   const auto *const target = g_ShipList.FindShip(m_nInfoCharacterIndex);
+                   const bool horizontal = target && target->pAttr && target->pShip;
+                   m_ShipHP.pImage->SetColor(horizontal ? (m_ShipHP.dwColor & 0xFFFFFF) : m_ShipHP.dwColor);
+          @@ -532,7 +545,8 @@
+                                         m_nDisplayedShipClass <= 8 && m_txtShipType.nFontID >= 0;
+                   m_Class.pImage->SetColor(numbered ? (m_Class.dwColor & 0xFFFFFF) : m_Class.dwColor);
+                   m_Nation.pImage->SetColor(m_Nation.dwColor);
+          -        m_Cannon.pImage->SetColor(m_Cannon.dwColor);
+          +        const bool panel = horizontal && !target->isDead && HasTargetStatusLayout();
+          +        m_Cannon.pImage->SetColor(panel ? (m_Cannon.dwColor & 0xFFFFFF) : m_Cannon.dwColor);
+                   m_Sail.pImage->SetColor(m_Sail.dwColor);
+                   m_Charge.pImage->SetColor(m_Charge.dwColor);
+                   m_SailTo.pImage->SetColor(m_SailTo.dwColor); // boal
+          @@ -589,83 +603,162 @@
+                            (r.left + r.right) / 2, r.top, "%s", label.c_str());
+           }
+           
+          -void ISPYGLASS::DrawTargetStatusBars() const
+          -{
+          -    // Do not cache attribute pointers: a ship may sink or leave between frames.
+          -    const auto *const target = g_ShipList.FindShip(m_nInfoCharacterIndex);
+          -    if (!rs || !target || !target->pAttr || !target->pShip || target->isDead)
+          -        return;
+          -    const auto *const attr = target->pAttr;
+          -    const auto *const stats = attr->GetAttributeClass("stats");
+          -    const auto *const crew = attr->GetAttributeClass("crew");
+          -    const auto maxValue = [stats](const char *name, float fallback) {
+          +namespace
+          +{
+          +int32_t StatusPercent(float current, float maximum)
+          +{
+          +    if (!std::isfinite(current) || !std::isfinite(maximum) || current < 0.f || maximum <= 0.f)
+          +        return -1;
+          +    return static_cast<int32_t>(std::lround(100.f * std::clamp(current / maximum, 0.f, 1.f)));
+          +}
+          +
+          +int32_t StatusCannons(const ATTRIBUTES *ship, const ATTRIBUTES *stats, int32_t reported)
+          +{
+          +    // Match BNH's GetLocalShipAttrib("CurCanQty"): installed guns are the
+          +    // sum of the four broadside/bow/stern quantities, not the ship's maximum.
+          +    const auto *cannons = ship->GetAttributeClass("Cannons");
+          +    if (cannons && cannons->GetAttributeAsDword("Type", 0xffffffffu) == 31u) // BNH CANNON_TYPE_NONECANNON
+          +        return 0;
+          +    const auto *borts = cannons ? cannons->GetAttributeClass("Borts") : nullptr;
+          +    if (borts)
+          +    {
+          +        int32_t sum = 0;
+          +        bool complete = true;
+          +        for (const char *name : {"cannonf", "cannonb", "cannonl", "cannonr"})
+          +        {
+          +            const auto *side = borts->GetAttributeClass(name);
+          +            const auto qty = side ? side->GetAttributeAsDword("qty", 0xffffffffu) : 0xffffffffu;
+          +            if (qty > 1000u)
+          +            {
+          +                complete = false;
+          +                break;
+          +            }
+          +            sum += static_cast<int32_t>(qty);
+          +        }
+          +        if (complete)
+          +            return sum;
+          +    }
+          +    // If the local counts have not been initialized, prefer spyglass data.
+          +    if (reported >= 0)
+          +        return reported;
+          +    const auto qty = stats ? stats->GetAttributeAsDword("CannonsQuantity", 0xffffffffu) : 0xffffffffu;
+          +    return qty <= 1000u ? static_cast<int32_t>(qty) : -1;
+          +}
+          +}
+          +
+          +bool ISPYGLASS::HasTargetStatusLayout() const
+          +{
+          +    const auto &icon = m_ShipImage.rPos;
+          +    return rs && m_txtShipType.nFontID >= 0 && rs->CharHeight(m_txtShipType.nFontID) > 0 &&
+          +           icon.right - icon.left >= 16 && icon.bottom - icon.top >= 16 &&
+          +           std::min(icon.top, m_Class.rPos.top) > 80;
+          +}
+          +
+          +bool ISPYGLASS::DrawTargetStatus() const
+          +{
+          +    // Never hold ship attribute pointers between frames.
+          +    const auto *target = g_ShipList.FindShip(m_nInfoCharacterIndex);
+          +    if (!target || !target->pAttr || !target->pShip || target->isDead || !HasTargetStatusLayout())
+          +        return false;
+          +    const auto *attr = target->pAttr;
+          +    const auto *stats = attr->GetAttributeClass("stats");
+          +    const auto *crew = attr->GetAttributeClass("crew");
+          +    const auto maximum = [stats](const char *name, float fallback) {
+                   return stats ? stats->GetAttributeAsFloat(name, fallback) : fallback;
+               };
+          -    const auto fraction = [](float current, float maximum) {
+          -        if (!std::isfinite(current) || !std::isfinite(maximum) || maximum <= 0.f)
+          -            return 0.f;
+          -        return std::clamp(current / maximum, 0.f, 1.f);
+          +    const float crewNow = crew ? crew->GetAttributeAsFloat("quantity", -1.f) : -1.f;
+          +    const float crewMax = maximum("MaxCrew", static_cast<float>(target->maxCrew));
+          +    const int32_t values[] = {
+          +        StatusPercent(attr->GetAttributeAsFloat("HP", -1.f), maximum("HP", static_cast<float>(target->maxHP))),
+          +        StatusPercent(attr->GetAttributeAsFloat("SP", -1.f), maximum("SP", static_cast<float>(target->maxSP))),
+          +        StatusPercent(crewNow, crewMax),
+          +        StatusCannons(attr, stats, m_nReportedCannons)
+               };
+          -    // These are the same live values and stat overrides used by our own HUD.
+          -    // The target must still have been found by the original spyglass logic.
+          -    const float values[] = {
+          -        fraction(attr->GetAttributeAsFloat("HP", 0.f), maxValue("HP", static_cast<float>(target->maxHP))),
+          -        fraction(attr->GetAttributeAsFloat("SP", 0.f), maxValue("SP", static_cast<float>(target->maxSP))),
+          -        fraction(crew ? crew->GetAttributeAsFloat("quantity", 0.f) : 0.f,
+          -                 maxValue("MaxCrew", static_cast<float>(target->maxCrew)))};
+          -    const uint32_t colors[] = {
+          -        ARGB(255, 220, 75, 58),   // hull: red
+          -        ARGB(255, 84, 157, 241),  // sails: blue
+          -        ARGB(255, 109, 191, 95)   // crew: green
+          +
+          +    // Four tiles above the original class badge, aligned at the left of
+          +    // the ship portrait. At lower resolutions shrink to the available space.
+          +    const auto &icon = m_ShipImage.rPos;
+          +    const float bottom = static_cast<float>(std::min(icon.top, m_Class.rPos.top));
+          +    const float left = static_cast<float>(icon.left);
+          +    D3DVIEWPORT9 vp{};
+          +    rs->GetViewport(&vp);
+          +    const float viewportWidth = vp.Width ? static_cast<float>(vp.Width) : 1024.f;
+          +    const float scale = std::min({(icon.bottom - icon.top) / 64.f, (bottom - 4.f) / 105.f,
+          +                                  std::max(16.f, viewportWidth - left - 4.f) / 312.f});
+          +    if (scale <= 0.f)
+          +        return false;
+          +    const float cell = 78.f * scale;
+          +    const float side = 50.f * scale;
+          +    const float gap = 3.f * scale;
+          +    const float textHeight = 19.f * scale;
+          +    const float secondaryHeight = 13.f * scale;
+          +    const float top = bottom - (side + textHeight + secondaryHeight + 4.f * gap);
+          +    const float fontHeight = static_cast<float>(rs->CharHeight(m_txtShipType.nFontID));
+          +    const int32_t font = m_txtShipType.nFontID;
+          +
+          +    // Subtle background makes the panel readable even if it overlaps the lens.
+          +    const float right = left + 4.f * cell;
+          +    const uint32_t backColor = ARGB(180, 12, 14, 17);
+          +    const BI_COLORONLY_VERTEX panel[4] = {
+          +        {CVECTOR(left, top - gap, 1.f), 0.5f, backColor},
+          +        {CVECTOR(left, bottom - gap, 1.f), 0.5f, backColor},
+          +        {CVECTOR(right, top - gap, 1.f), 0.5f, backColor},
+          +        {CVECTOR(right, bottom - gap, 1.f), 0.5f, backColor}
+               };
+          -
+          -    // Match the player's horizontal bars and portrait-relative dimensions.
+          -    // Use the actual spyglass icon rectangle, not fixed screen coordinates.
+          -    const auto &icon = m_ShipImage.rPos;
+          -    const float width = static_cast<float>(icon.right - icon.left);
+          -    const float iconHeight = static_cast<float>(icon.bottom - icon.top);
+          -    if (width < 16.f || iconHeight < 16.f)
+          -        return;
+          -    const float scale = iconHeight / 64.f;
+          -    const float height = 7.f * scale;
+          -    const float gap = 2.f * scale;
+          -    const float edge = 1.f * scale;
+          -    if (width <= 2.f * edge)
+          -        return;
+          -    const float left = static_cast<float>(icon.left);
+          -    const float right = left + width;
+          -    // The original class badge is immediately above the portrait; keep it.
+          -    const float bottom = static_cast<float>(std::min(icon.top, m_Class.rPos.top)) - 4.f * scale;
+          -    const float firstTop = bottom - 3.f * height - 2.f * gap;
+          -
+          -    std::array<BI_COLORONLY_VERTEX, 54> vertices{};
+          -    size_t count = 0;
+          -    const auto rect = [&](float x1, float y1, float x2, float y2, uint32_t color) {
+          -        if (x2 <= x1 || y2 <= y1)
+          -            return;
+          -        const BI_COLORONLY_VERTEX tl{CVECTOR(x1, y1, 1.f), 0.5f, color};
+          -        const BI_COLORONLY_VERTEX bl{CVECTOR(x1, y2, 1.f), 0.5f, color};
+          -        const BI_COLORONLY_VERTEX tr{CVECTOR(x2, y1, 1.f), 0.5f, color};
+          -        const BI_COLORONLY_VERTEX br{CVECTOR(x2, y2, 1.f), 0.5f, color};
+          -        vertices[count++] = tl;
+          -        vertices[count++] = bl;
+          -        vertices[count++] = tr;
+          -        vertices[count++] = tr;
+          -        vertices[count++] = bl;
+          -        vertices[count++] = br;
+          +    rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, BI_COLORONLY_VERTEX_FORMAT, 2,
+          +                        panel, sizeof(BI_COLORONLY_VERTEX), "battle_only_color");
+          +
+          +    // The existing atlas is 512 x 128 px, in order Hull, Sails, Cannons, Crew.
+          +    // Display order is Hull, Sails, Crew, Cannons. Half-texel inset prevents
+          +    // neighbouring icon bleed with linear filtering.
+          +    const int atlasCells[] = {0, 1, 3, 2};
+          +    const char *names[] = {"Rumpf", "Segel", "Mannschaft", "Kanonen"};
+          +    if (m_nStatusTexture >= 0)
+          +    {
+          +        rs->TextureSet(0, m_nStatusTexture);
+          +        for (int i = 0; i < 4; ++i)
+          +        {
+          +            const float x = left + (i + 0.5f) * cell - side / 2.f;
+          +            const float u0 = (128.f * atlasCells[i] + 0.5f) / 512.f;
+          +            const float u1 = (128.f * (atlasCells[i] + 1) - 0.5f) / 512.f;
+          +            const float v0 = 0.5f / 128.f, v1 = 127.5f / 128.f;
+          +            const uint32_t color = 0xff808080; // battle technique uses modulate2x
+          +            const BI_COLOR_VERTEX quad[4] = {
+          +                {CVECTOR(x, top, 1.f), 0.5f, color, u0, v0},
+          +                {CVECTOR(x, top + side, 1.f), 0.5f, color, u0, v1},
+          +                {CVECTOR(x + side, top, 1.f), 0.5f, color, u1, v0},
+          +                {CVECTOR(x + side, top + side, 1.f), 0.5f, color, u1, v1}
+          +            };
+          +            rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, BI_COLOR_VERTEX_FORMAT, 2,
+          +                                quad, sizeof(BI_COLOR_VERTEX), "battle_tex_col_Rectangle");
+          +        }
+          +    }
+          +
+          +    const auto print = [&](int32_t cellIndex, const std::string &text, float y, float height, uint32_t color) {
+          +        float fontScale = height / fontHeight;
+          +        const float width = static_cast<float>(rs->StringWidth(text, font, fontScale));
+          +        if (width > cell - 2.f * gap && width > 0.f)
+          +            fontScale *= (cell - 2.f * gap) / width;
+          +        rs->ExtPrint(font, color, 0, PR_ALIGN_CENTER, true, fontScale, 0, 0,
+          +                     static_cast<int32_t>(std::lround(left + (cellIndex + 0.5f) * cell)),
+          +                     static_cast<int32_t>(std::lround(y)), "%s", text.c_str());
+               };
+          -    for (int i = 0; i < 3; ++i)
+          -    {
+          -        const float top = firstTop + i * (height + gap);
+          -        rect(left, top, right, top + height, ARGB(230, 115, 111, 98));
+          -        rect(left + edge, top + edge, right - edge, top + height - edge, ARGB(230, 18, 19, 23));
+          -        rect(left + edge, top + edge, left + edge + (width - 2.f * edge) * values[i],
+          -             top + height - edge, colors[i]);
+          -    }
+          -    if (count > 0)
+          -        rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, BI_COLORONLY_VERTEX_FORMAT,
+          -                            static_cast<uint32_t>(count / 3), vertices.data(), sizeof(BI_COLORONLY_VERTEX),
+          -                            "battle_only_color");
+          +    for (int i = 0; i < 4; ++i)
+          +    {
+          +        if (m_nStatusTexture < 0)
+          +            print(i, names[i], top + (side - secondaryHeight) / 2.f, secondaryHeight, 0xffffe8b5);
+          +        const auto value = values[i];
+          +        const std::string text = value < 0 ? "-" : std::to_string(value) + (i < 3 ? "%" : "");
+          +        const uint32_t color = value < 0 ? 0xffb0b0b0 : i == 3 ? 0xffffe8b5 :
+          +                               value >= 75 ? 0xff9ee887 : value >= 35 ? 0xffffcd69 : 0xffff7770;
+          +        print(i, text, top + side + gap, textHeight, color);
+          +    }
+          +    // Crew strength in absolute numbers is useful for boarding as well.
+          +    if (values[2] >= 0 && crewNow <= 100000.f && crewMax <= 100000.f)
+          +        print(2, std::to_string(static_cast<int32_t>(std::lround(crewNow))) + "/" +
+          +                 std::to_string(static_cast<int32_t>(std::lround(crewMax))),
+          +              top + side + textHeight + 2.f * gap, secondaryHeight, 0xffffe8b5);
+          +    return true;
+           }
+           
+           void ISPYGLASS::FindNewTargetShip()
+          @@ -835,6 +928,7 @@
+                   m_txtShipSpeed.sText = "";
+               }
+           
+          +    m_nReportedCannons = nCurCannons;
+               if (nCurCannons >= 0 && nMaxCannons >= 0)
+               {
+                   sprintf_s(param, sizeof(param), "%d/%d", nCurCannons, nMaxCannons);
+          STORM_SPYGLASS_STATUS_ICONS_V29_PATCH
+          git apply --check "$RUNNER_TEMP/spyglass-status-icons-v29.patch"
+          git apply "$RUNNER_TEMP/spyglass-status-icons-v29.patch"
+
+      - name: Fernrohr Kapitaenswerte und getrennte Anzeigen V30
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/spyglass-captain-details-v30.patch" <<'STORM_SPYGLASS_CAPTAIN_DETAILS_V30_PATCH'
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.h
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.h
+          @@ -184,6 +184,15 @@
+               void DrawTargetClass() const;
+               int32_t m_nDisplayedShipClass = -1;
+               void EnlargeInfoDisplay();
+          +    void LayoutTelescopeDetails();
+          +    void DrawTelescopeDetails() const;
+          +    bool m_bDetailsLayout = false;
+          +    bool m_bChargeKnown = false;
+          +    int32_t m_nCaptainSkills[5] = {-1, -1, -1, -1, -1};
+          +    float m_fSkillDetailCell = 0.f;
+          +    float m_fMetricDetailCell = 0.f;
+          +    float m_fSkillDetailScale = 1.f;
+          +    float m_fMetricDetailScale = 1.f;
+               void FindNewTargetShip();
+               void TurnOnSpyGlassCamera();
+               void ChangeTelescopeType(const char *pcTextureName, float fZoomScale, float fActivateTime, float fUpdateTime);
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          @@ -181,6 +181,7 @@
+               m_txtShipCrew.LoadFromAttr(rs, GetAttr("text.crew"), "", 144, 700);
+           
+               EnlargeInfoDisplay();
+          +    LayoutTelescopeDetails();
+           
+               // Existing BNH ship-menu atlas: Hull, Sails, Cannons, Crew.
+               // Allocate once, not every frame; no resource replacement required.
+          @@ -278,6 +279,124 @@
+               metric(m_ImgCaptainBoarding, &m_TextCaptainBoarding);
+           }
+           
+          +namespace
+          +{
+          +struct TelescopeDetailPlacement
+          +{
+          +    float skillScale = 0.f;
+          +    float metricScale = 0.f;
+          +    float skillLeft = 0.f;
+          +    float metricLeft = 0.f;
+          +    float bottom = 0.f;
+          +};
+          +
+          +TelescopeDetailPlacement DetailPlacement(float width, float right, float bottom, float portraitHeight)
+          +{
+          +    TelescopeDetailPlacement result;
+          +    if (width < 480.f || bottom < 100.f || portraitHeight < 16.f)
+          +        return result;
+          +    // Leave three distinct screen zones: status on the left, movement/ammo
+          +    // in the middle, captain skills on the right. Shrink on smaller screens.
+          +    const float scale = portraitHeight / 64.f;
+          +    const float rightEdge = std::min(width - 12.f, right);
+          +    result.skillScale = std::min({scale, (rightEdge - width * 0.61f - 6.f) / (5.f * 88.f),
+          +                                  (bottom - 6.f) / 100.f});
+          +    result.metricScale = std::min({scale, width * 0.27f / (3.f * 102.f),
+          +                                   (bottom - 6.f) / 100.f});
+          +    if (result.skillScale < 0.35f || result.metricScale < 0.35f)
+          +        return {};
+          +    result.skillLeft = rightEdge - 5.f * 88.f * result.skillScale;
+          +    result.metricLeft = width * 0.47f - 1.5f * 102.f * result.metricScale;
+          +    result.bottom = bottom;
+          +    return result;
+          +}
+          +}
+          +
+          +void ISPYGLASS::LayoutTelescopeDetails()
+          +{
+          +    if (!rs || m_txtShipType.nFontID < 0 || rs->CharHeight(m_txtShipType.nFontID) <= 0)
+          +        return;
+          +    D3DVIEWPORT9 vp{};
+          +    rs->GetViewport(&vp);
+          +    const auto &ship = m_ShipImage.rPos;
+          +    const auto &captain = m_CaptainFace.rPos;
+          +    // Place skills above the captain name; never cover the name or portrait.
+          +    const float bottom = static_cast<float>(std::min({ship.top, m_Class.rPos.top,
+          +        captain.top, static_cast<decltype(captain.top)>(m_TextCaptainName.pos.y)})) - 6.f;
+          +    const auto layout = DetailPlacement(static_cast<float>(vp.Width), static_cast<float>(captain.right),
+          +                                        bottom, static_cast<float>(ship.bottom - ship.top));
+          +    if (layout.skillScale <= 0.f || layout.metricScale <= 0.f)
+          +        return;
+          +    m_fSkillDetailScale = layout.skillScale;
+          +    m_fMetricDetailScale = layout.metricScale;
+          +    m_fSkillDetailCell = 88.f * layout.skillScale;
+          +    m_fMetricDetailCell = 102.f * layout.metricScale;
+          +    const auto place = [](ImageParam &image, float center, float bottom, float scale) {
+          +        const float side = 50.f * scale;
+          +        const float top = bottom - 91.f * scale;
+          +        image.rPos.left = static_cast<int32_t>(std::lround(center - side / 2.f));
+          +        image.rPos.right = static_cast<int32_t>(std::lround(center + side / 2.f));
+          +        image.rPos.top = static_cast<int32_t>(std::lround(top));
+          +        image.rPos.bottom = static_cast<int32_t>(std::lround(top + side));
+          +        if (image.pImage)
+          +            image.pImage->SetPosition(image.rPos.left, image.rPos.top, image.rPos.right, image.rPos.bottom);
+          +    };
+          +    ImageParam *skills[] = {&m_ImgCaptainBoarding, &m_ImgCaptainNavigation, &m_ImgCaptainAccuracy,
+          +                            &m_ImgCaptainCannon, &m_ImgCaptainFencing};
+          +    for (int i = 0; i < 5; ++i)
+          +        place(*skills[i], layout.skillLeft + (i + 0.5f) * m_fSkillDetailCell, layout.bottom, layout.skillScale);
+          +    // Keep all original textures, including the cannon skill's actual cannon.
+          +    // The ammunition type also remains available when the game reveals it.
+          +    ImageParam *metrics[] = {&m_Sail, &m_SailTo, &m_Charge};
+          +    for (int i = 0; i < 3; ++i)
+          +        place(*metrics[i], layout.metricLeft + (i + 0.5f) * m_fMetricDetailCell, layout.bottom, layout.metricScale);
+          +    m_bDetailsLayout = true;
+          +}
+          +
+          +void ISPYGLASS::DrawTelescopeDetails() const
+          +{
+          +    const int32_t font = m_txtShipType.nFontID;
+          +    const float fontHeight = static_cast<float>(rs->CharHeight(font));
+          +    if (font < 0 || fontHeight <= 0.f)
+          +        return;
+          +    const auto print = [&](const ImageParam &image, float cell, float scale, const std::string &text,
+          +                           float yOffset, float height, uint32_t color) {
+          +        float fontScale = height * scale / fontHeight;
+          +        const float width = static_cast<float>(rs->StringWidth(text, font, fontScale));
+          +        if (width > cell - 4.f * scale && width > 0.f)
+          +            fontScale *= (cell - 4.f * scale) / width;
+          +        const auto &r = image.rPos;
+          +        rs->ExtPrint(font, color, 0, PR_ALIGN_CENTER, true, fontScale, 0, 0,
+          +                     (r.left + r.right) / 2, r.bottom + static_cast<int32_t>(std::lround(yOffset * scale)),
+          +                     "%s", text.c_str());
+          +    };
+          +    const ImageParam *skills[] = {&m_ImgCaptainBoarding, &m_ImgCaptainNavigation, &m_ImgCaptainAccuracy,
+          +                                  &m_ImgCaptainCannon, &m_ImgCaptainFencing};
+          +    const char *names[] = {"Entern", "Navigation", "Treffsicherheit", "Kanonen", "Verteidigung"};
+          +    for (int i = 0; i < 5; ++i)
+          +    {
+          +        const int32_t value = m_nCaptainSkills[i];
+          +        if (value < 0)
+          +            continue; // do not reveal information the original spyglass withholds
+          +        const uint32_t color = value >= 8 ? 0xff9ee887 : value >= 4 ? 0xffffcd69 : 0xffff7770;
+          +        print(*skills[i], m_fSkillDetailCell, m_fSkillDetailScale, names[i], 2.f, 14.f, 0xffffe8b5);
+          +        // MAX_CHARACTER_SKILL is 10 in BNH, unlike the ship-health percentages.
+          +        print(*skills[i], m_fSkillDetailCell, m_fSkillDetailScale, std::to_string(value) + "/10",
+          +              19.f, 19.f, color);
+          +    }
+          +    const auto metric = [&](const ImageParam &image, const std::string &name, const std::string &value) {
+          +        if (value.empty())
+          +            return;
+          +        print(image, m_fMetricDetailCell, m_fMetricDetailScale, name, 2.f, 14.f, 0xffffe8b5);
+          +        print(image, m_fMetricDetailCell, m_fMetricDetailScale, value, 19.f, 19.f, 0xffffe8b5);
+          +    };
+          +    // Do not change the original script's speed or distance units/calculation.
+          +    metric(m_Sail, "Geschwindigkeit", m_txtShipSpeed.sText);
+          +    metric(m_SailTo, "Entfernung", m_txtSailTo.sText);
+          +    if (m_bChargeKnown)
+          +        print(m_Charge, m_fMetricDetailCell, m_fMetricDetailScale, "Munition", 2.f, 14.f, 0xffffe8b5);
+          +}
+          +
+           void ISPYGLASS::Execute(uint32_t delta_time)
+           {
+               CONTROL_STATE in{};
+          @@ -326,17 +445,22 @@
+                       m_txtShipName.Print();
+                       if (!statusDrawn)
+                           m_txtCannons.Print();
+          -            m_txtShipSpeed.Print();
+          -            m_txtSailTo.Print(); // boal
+                       if (!statusDrawn)
+                           m_txtShipCrew.Print();
+           
+                       m_TextCaptainName.Print();
+          -            m_TextCaptainFencing.Print();
+          -            m_TextCaptainCannon.Print();
+          -            m_TextCaptainAccuracy.Print();
+          -            m_TextCaptainNavigation.Print();
+          -            m_TextCaptainBoarding.Print();
+          +            if (m_bDetailsLayout)
+          +                DrawTelescopeDetails();
+          +            else
+          +            {
+          +                m_txtShipSpeed.Print();
+          +                m_txtSailTo.Print();
+          +                m_TextCaptainFencing.Print();
+          +                m_TextCaptainCannon.Print();
+          +                m_TextCaptainAccuracy.Print();
+          +                m_TextCaptainNavigation.Print();
+          +                m_TextCaptainBoarding.Print();
+          +            }
+                   }
+               }
+           }
+          @@ -512,6 +636,9 @@
+               m_nInfoCharacterIndex = nCharIndex;
+               m_nDisplayedShipClass = -1;
+               m_nReportedCannons = -1;
+          +    for (auto &value : m_nCaptainSkills)
+          +        value = -1;
+          +    m_bChargeKnown = false;
+               if (m_nInfoCharacterIndex < 0)
+                   m_bIsPresentShipInfo = false;
+               else
+          @@ -683,8 +810,8 @@
+               D3DVIEWPORT9 vp{};
+               rs->GetViewport(&vp);
+               const float viewportWidth = vp.Width ? static_cast<float>(vp.Width) : 1024.f;
+          -    const float scale = std::min({(icon.bottom - icon.top) / 64.f, (bottom - 4.f) / 105.f,
+          -                                  std::max(16.f, viewportWidth - left - 4.f) / 312.f});
+          +    const float scale = std::min({(icon.bottom - icon.top) / 64.f, (bottom - 4.f) / 120.f,
+          +                                  std::max(16.f, viewportWidth * 0.30f - left - 4.f) / 312.f});
+               if (scale <= 0.f)
+                   return false;
+               const float cell = 78.f * scale;
+          @@ -692,7 +819,8 @@
+               const float gap = 3.f * scale;
+               const float textHeight = 19.f * scale;
+               const float secondaryHeight = 13.f * scale;
+          -    const float top = bottom - (side + textHeight + secondaryHeight + 4.f * gap);
+          +    const float labelHeight = 13.f * scale;
+          +    const float top = bottom - (side + labelHeight + textHeight + secondaryHeight + 5.f * gap);
+               const float fontHeight = static_cast<float>(rs->CharHeight(m_txtShipType.nFontID));
+               const int32_t font = m_txtShipType.nFontID;
+           
+          @@ -745,19 +873,19 @@
+               };
+               for (int i = 0; i < 4; ++i)
+               {
+          -        if (m_nStatusTexture < 0)
+          -            print(i, names[i], top + (side - secondaryHeight) / 2.f, secondaryHeight, 0xffffe8b5);
+          +        // The text label also remains usable if the original icon atlas is absent.
+          +        print(i, names[i], top + side + gap, labelHeight, 0xffffe8b5);
+                   const auto value = values[i];
+                   const std::string text = value < 0 ? "-" : std::to_string(value) + (i < 3 ? "%" : "");
+                   const uint32_t color = value < 0 ? 0xffb0b0b0 : i == 3 ? 0xffffe8b5 :
+                                          value >= 75 ? 0xff9ee887 : value >= 35 ? 0xffffcd69 : 0xffff7770;
+          -        print(i, text, top + side + gap, textHeight, color);
+          +        print(i, text, top + side + labelHeight + 2.f * gap, textHeight, color);
+               }
+               // Crew strength in absolute numbers is useful for boarding as well.
+               if (values[2] >= 0 && crewNow <= 100000.f && crewMax <= 100000.f)
+                   print(2, std::to_string(static_cast<int32_t>(std::lround(crewNow))) + "/" +
+                            std::to_string(static_cast<int32_t>(std::lround(crewMax))),
+          -              top + side + textHeight + 2.f * gap, secondaryHeight, 0xffffe8b5);
+          +              top + side + labelHeight + textHeight + 3.f * gap, secondaryHeight, 0xffffe8b5);
+               return true;
+           }
+           
+          @@ -1053,6 +1181,13 @@
+                   frUV.bottom = 1.f;
+                   m_CaptainFace.ChangeIcon(m_pImgRender, param, frUV);
+               }
+          +    // Keep the received skill levels and the game's own visibility filter.
+          +    m_nCaptainSkills[0] = nBoarding;
+          +    m_nCaptainSkills[1] = nNavigation;
+          +    m_nCaptainSkills[2] = nAccuracy;
+          +    m_nCaptainSkills[3] = nCannon;
+          +    m_nCaptainSkills[4] = nFencing; // script sends SKILL_DEFENCE for this slot
+          +    m_bChargeKnown = nCharge >= 0 && static_cast<size_t>(nCharge) < m_aChargeUV.size();
+               // further edit the skill icons to hide / show
+               if (nFencing >= 0)
+               {
+          STORM_SPYGLASS_CAPTAIN_DETAILS_V30_PATCH
+          git apply --check "$RUNNER_TEMP/spyglass-captain-details-v30.patch"
+          git apply "$RUNNER_TEMP/spyglass-captain-details-v30.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -3894,6 +4903,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v26-Windows-x64
+          name: BNH-Schusssektoren-v30-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

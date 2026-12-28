@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V30 - Fernrohr Kapitaenswerte und Kanonensymbole
+name: BNH Schusssektoren V31 - Alt Tab Wetterbeleuchtung und Himmel
 
 on:
   workflow_dispatch:
@@ -4871,6 +4871,230 @@ jobs:
           git apply --check "$RUNNER_TEMP/spyglass-captain-details-v30.patch"
           git apply "$RUNNER_TEMP/spyglass-captain-details-v30.patch"
 
+      - name: Alt Tab Wetterbeleuchtung und Himmel wiederherstellen V31
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/weather-device-restore-v31.patch" <<'STORM_WEATHER_DEVICE_RESTORE_V31_PATCH'
+          --- a/src/libs/weather/src/weather.h
+          +++ b/src/libs/weather/src/weather.h
+          @@ -9,7 +9,8 @@
+           class WEATHER : public WEATHER_BASE
+           {
+             private:
+          -    VDX9RENDER *pRS;
+          +    VDX9RENDER *pRS = nullptr;
+          +    bool m_bWeatherStatesReady = false;
+           
+               float fFloats[MAX_FLOAT_PARAMS];
+               int32_t iLongs[MAX_LONG_PARAMS];
+          @@ -39,6 +40,7 @@
+               void UpdateSunMoonPos();
+           
+               void SetCommonStates();
+          +    void RestoreRender();
+               void CleanUP();
+           
+               // Weather_Base function
+          @@ -71,10 +73,11 @@
+                   case Stage::realize:
+                       Realize(delta);
+                       break;
+          -            /*case Stage::lost_render:
+          -                LostRender(delta); break;
+          -            case Stage::restore_render:
+          -                RestoreRender(delta); break;*/
+          +        case Stage::restore_render:
+          +            RestoreRender();
+          +            break;
+          +        default:
+          +            break;
+                   }
+               }
+           };
+          --- a/src/libs/weather/src/weather.cpp
+          +++ b/src/libs/weather/src/weather.cpp
+          @@ -183,6 +183,9 @@
+           
+           void WEATHER::CleanUP()
+           {
+          +    m_bWeatherStatesReady = false;
+          +    if (!pRS)
+          +        return;
+               pRS->SetRenderState(D3DRS_FOGENABLE, false);
+               pRS->LightEnable(0, false);
+           }
+          @@ -269,6 +272,16 @@
+               core.Trace("Weather: Load ini complete");
+           }*/
+           
+          +void WEATHER::RestoreRender()
+          +{
+          +    // ResetDevice resets the ambient light, fog and light 0. Restore the
+          +    // configured weather without reinitializing the game or advancing time.
+          +    if (!pRS || !m_bWeatherStatesReady)
+          +        return;
+          +    SetCommonStates();
+          +    core.Trace("BNH V31: weather light and fog restored");
+          +}
+          +
+           void WEATHER::SetCommonStates()
+           {
+               pRS->SetRenderState(D3DRS_FOGENABLE, GetInt(whi_fog_enable));
+          @@ -284,7 +297,7 @@
+               const auto fSunHeightAngle = GetFloat(whf_sun_height_angle);
+               const auto fSunAzimuthAngle = GetFloat(whf_sun_azimuth_angle);
+               CVECTOR vSun, vSunColor, vSunLight;
+          -    D3DLIGHT9 sun;
+          +    D3DLIGHT9 sun{};
+           
+               if (fFloats[whf_time_speed] == 0.f)
+               {
+          @@ -519,6 +532,7 @@
+               if (*pAttribute == "isDone")
+               {
+                   SetCommonStates();
+          +        m_bWeatherStatesReady = true;
+               }
+               return 0;
+           }
+          --- a/src/libs/weather/src/sky.h
+          +++ b/src/libs/weather/src/sky.h
+          @@ -79,6 +79,8 @@
+               // sky section
+               void GenerateSky(bool initialize);
+               void LoadTextures();
+          +    void RestoreMissingSkyTextures();
+          +    bool m_bSkyInitialized = false;
+               void Release();
+           
+               // fog section
+          --- a/src/libs/weather/src/sky.cpp
+          +++ b/src/libs/weather/src/sky.cpp
+          @@ -5,6 +5,7 @@
+           #include "math_inlines.h"
+           
+           #include <imgui.h>
+          +#include <cmath>
+           
+           namespace
+           {
+          @@ -154,12 +155,22 @@
+               vertices[idx] = CreateFogVertex(CVECTOR(0.0f, kR, 0.0f));
+           
+               auto *vertBuf = static_cast<FOGVERTEX *>(pRS->LockVertexBuffer(iFogVertsID));
+          +    if (!vertBuf)
+          +    {
+          +        core.Trace("BNH V31: fog vertex buffer lock failed");
+          +        return;
+          +    }
+               memcpy(vertBuf, vertices, kFogVertsNum * sizeof(FOGVERTEX));
+               pRS->UnLockVertexBuffer(iFogVertsID);
+           
+               if (initialize)
+               {
+                   auto *indBuf = static_cast<uint16_t *>(pRS->LockIndexBuffer(iFogIndexID));
+          +        if (!indBuf)
+          +        {
+          +            core.Trace("BNH V31: fog index buffer lock failed");
+          +            return;
+          +        }
+                   memcpy(indBuf, indices, kFogTrgsNum * 2);
+                   pRS->UnLockIndexBuffer(iFogIndexID);
+               }
+          @@ -266,18 +277,27 @@
+                   Verts[i].diffuse = 0xFFFFFFFF;
+                   Verts[i].pos *= fSkySize;
+                   Verts[i].pos += skyOffset_;
+          +        Verts[i].tu2 = Verts[i].tu;
+          +        Verts[i].tv2 = Verts[i].tv;
+                   Verts[i + 20] = Verts[i];
+                   Verts[i + 20].pos.y = -Verts[i + 20].pos.y;
+          -        Verts[i].tu2 = Verts[i].tu;
+          -        Verts[i].tv2 = Verts[i].tv;
+               }
+           
+               auto *pVertBuf = static_cast<SKYVERTEX *>(pRS->LockVertexBuffer(iSkyVertsID));
+          -    if (pVertBuf)
+          -        memcpy(pVertBuf, &Verts[0], sizeof(Verts));
+          +    if (!pVertBuf)
+          +    {
+          +        core.Trace("BNH V31: sky vertex buffer lock failed");
+          +        return;
+          +    }
+          +    memcpy(pVertBuf, &Verts[0], sizeof(Verts));
+               pRS->UnLockVertexBuffer(iSkyVertsID);
+           
+               auto *pTrgs = static_cast<uint16_t *>(pRS->LockIndexBuffer(iSkyIndexID));
+          +    if (!pTrgs)
+          +    {
+          +        core.Trace("BNH V31: sky index buffer lock failed");
+          +        return;
+          +    }
+               for (size_t i = 0; i < 10; i++)
+               {
+                   *pTrgs++ = static_cast<uint16_t>(i * 4) + 0;
+          @@ -492,6 +512,7 @@
+               if (*pAttribute == "isDone")
+               {
+                   GenerateSky(true);
+          +        m_bSkyInitialized = true;
+                   return 0;
+               }
+           
+          @@ -511,9 +532,49 @@
+               return 0;
+           }
+           
+          +void SKY::RestoreMissingSkyTextures()
+          +{
+          +    // File textures use the managed pool; do not reload or release valid
+          +    // textures merely because the device was reset.
+          +    if (aSkyDirArray.empty() || !std::isfinite(fTimeFactor) ||
+          +        fTimeFactor < 0.f || fTimeFactor > static_cast<float>(aSkyDirArray.size()))
+          +        return;
+          +    std::string current, next;
+          +    GetSkyDirStrings(current, next);
+          +    const char *names[SKY_NUM_TEXTURES] = {"sky_fr.tga", "sky_lf.tga", "sky_bk.tga", "sky_rt.tga", "sky_up.tga"};
+          +    int missing = 0;
+          +    int recovered = 0;
+          +    const auto restore = [&](int32_t &id, const std::string &dir, const char *name) {
+          +        if (id >= 0)
+          +            return;
+          +        ++missing;
+          +        if (dir.empty())
+          +            return;
+          +        const auto path = dir + name;
+          +        // TextureCreate uses a fixed-size internal filename buffer.
+          +        if (path.size() >= 256)
+          +            return;
+          +        id = pRS->TextureCreate(path.c_str());
+          +        if (id >= 0)
+          +            ++recovered;
+          +    };
+          +    for (int32_t i = 0; i < SKY_NUM_TEXTURES; ++i)
+          +    {
+          +        restore(TexturesID[i], current, names[i]);
+          +        if (aSkyDirArray.size() > 1)
+          +            restore(TexturesNextID[i], next, names[i]);
+          +    }
+          +    core.Trace("BNH V31: sky texture slots missing=%d recovered=%d", missing, recovered);
+          +}
+          +
+           void SKY::RestoreRender()
+           {
+          +    if (!pRS || !m_bSkyInitialized)
+          +        return;
+          +    RestoreMissingSkyTextures();
+          +    // Refresh sky and fog buffers without resetting the sky's rotation.
+               GenerateSky(false);
+          +    core.Trace("BNH V31: sky and fog geometry refresh attempted");
+           }
+           
+           void SKY::FillSkyDirArray(ATTRIBUTES *pAttribute)
+          STORM_WEATHER_DEVICE_RESTORE_V31_PATCH
+          git apply --check "$RUNNER_TEMP/weather-device-restore-v31.patch"
+          git apply "$RUNNER_TEMP/weather-device-restore-v31.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -4903,6 +5127,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v30-Windows-x64
+          name: BNH-Schusssektoren-v31-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V39.1 - Seezoom und Zielpfeil Buildfix
+name: BNH Schusssektoren V40 - Seewechsel und animierte Flaggen
 
 on:
   workflow_dispatch:
@@ -7136,6 +7136,277 @@ jobs:
           git apply --check "$RUNNER_TEMP/sea-camera-and-target-v39.patch"
           git apply "$RUNNER_TEMP/sea-camera-and-target-v39.patch"
 
+      - name: Weltkarte Seewechsel und animierte Flaggen V40
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/map-exit-flags-v40.patch" <<'STORM_MAP_EXIT_FLAGS_V40_PATCH'
+          --- a/src/libs/worldmap/src/wdm_islands.cpp
+          +++ b/src/libs/worldmap/src/wdm_islands.cpp
+          @@ -21,6 +21,115 @@
+           #include <algorithm>
+           #include <cmath>
+           #include <string_view>
+          +#include <cstring>
+          +#include <vector>
+          +
+          +namespace
+          +{
+          +// Recolor the neutral cloth row of the game's *loaded* atlas. It is the
+          +// same eight-frame white flag in all six BNH period textures (row 7).
+          +// Preserve the folds, transparent edges and original frame animation.
+          +std::vector<uint16_t> RecolorRecognitionFlags(const std::vector<uint16_t> &cloth,
+          +                                              unsigned width, unsigned height)
+          +{
+          +    std::vector<uint16_t> result(width * height * 2);
+          +    const unsigned frameWidth = width / 8;
+          +    for (unsigned frame = 0; frame < 8; ++frame)
+          +    {
+          +        const unsigned start = frame * frameWidth;
+          +        unsigned left = frameWidth, right = 0;
+          +        for (unsigned y = 0; y < height; ++y)
+          +            for (unsigned x = 0; x < frameWidth; ++x)
+          +                if (cloth[y * width + start + x] & 0xf000)
+          +                {
+          +                    left = std::min(left, x);
+          +                    right = std::max(right, x);
+          +                }
+          +        if (left > right)
+          +            continue;
+          +        for (unsigned x = 0; x < frameWidth; ++x)
+          +        {
+          +            unsigned top = height, bottom = 0;
+          +            for (unsigned y = 0; y < height; ++y)
+          +                if (cloth[y * width + start + x] & 0xf000)
+          +                {
+          +                    top = std::min(top, y);
+          +                    bottom = std::max(bottom, y);
+          +                }
+          +            const float u = (static_cast<float>(x) - left + .5f) / (right - left + 1);
+          +            for (unsigned y = 0; y < height; ++y)
+          +            {
+          +                const auto p = cloth[y * width + start + x];
+          +                if (!(p & 0xf000))
+          +                    continue;
+          +                const float v = (static_cast<float>(y) - top + .5f) / (bottom - top + 1);
+          +                const unsigned shade = (3 * ((p >> 8) & 15) + 6 * ((p >> 4) & 15) + (p & 15) + 5) / 10;
+          +                const auto tint = [p, shade](unsigned r, unsigned g, unsigned b) {
+          +                    return static_cast<uint16_t>((p & 0xf000) | (((r * shade + 7) / 15) << 8) |
+          +                                                 (((g * shade + 7) / 15) << 4) | ((b * shade + 7) / 15));
+          +                };
+          +                const unsigned pos = y * width + start + x;
+          +                result[pos] = u < 1.f / 3.f ? tint(3, 7, 15) :
+          +                              u < 2.f / 3.f ? tint(15, 15, 15) : tint(15, 4, 4);
+          +                result[width * height + pos] = v < .25f || v >= .75f ? tint(15, 4, 4) : tint(15, 13, 3);
+          +            }
+          +        }
+          +    }
+          +    return result;
+          +}
+          +
+          +int32_t CreateRecognitionFlags(VDX9RENDER *rs, int32_t sourceId, uint32_t frames, uint32_t rows)
+          +{
+          +    if (!rs || sourceId < 0 || frames != 8 || rows != 16)
+          +        return -1;
+          +    auto *base = rs->GetTextureFromID(sourceId);
+          +    if (!base || base->GetType() != D3DRTYPE_TEXTURE)
+          +        return -1;
+          +    auto *source = static_cast<IDirect3DTexture9 *>(base);
+          +    D3DSURFACE_DESC desc{};
+          +    if (FAILED(source->GetLevelDesc(0, &desc)) || desc.Format != D3DFMT_A4R4G4B4 ||
+          +        desc.Width < 32 || desc.Width > 2048 || desc.Height < 64 || desc.Height > 4096 ||
+          +        desc.Width % 8 || desc.Height % 16)
+          +        return -1;
+          +    const unsigned width = desc.Width, height = desc.Height / 16;
+          +    std::vector<uint16_t> cloth(width * height);
+          +    D3DLOCKED_RECT lock{};
+          +    if (FAILED(source->LockRect(0, &lock, nullptr, D3DLOCK_READONLY)))
+          +        return -1;
+          +    const bool validSource = lock.pBits && lock.Pitch >= static_cast<int>(width * sizeof(uint16_t));
+          +    if (validSource)
+          +        for (unsigned y = 0; y < height; ++y)
+          +            std::memcpy(cloth.data() + y * width,
+          +                        static_cast<const char *>(lock.pBits) + (7 * height + y) * lock.Pitch,
+          +                        width * sizeof(uint16_t));
+          +    if (FAILED(source->UnlockRect(0)) || !validSource ||
+          +        std::none_of(cloth.begin(), cloth.end(), [](uint16_t p) { return (p & 0xf000) != 0; }))
+          +        return -1;
+          +    const auto pixels = RecolorRecognitionFlags(cloth, width, height);
+          +    // Private managed texture: do not modify the shared original or allocate
+          +    // resources per rendered frame. It has the same horizontal frame UVs.
+          +    const int32_t id = rs->TextureCreate(width, height * 2, 1, 0, D3DFMT_A4R4G4B4, D3DPOOL_MANAGED);
+          +    if (id < 0)
+          +        return -1;
+          +    auto *output = static_cast<IDirect3DTexture9 *>(rs->GetTextureFromID(id));
+          +    if (!output || FAILED(output->LockRect(0, &lock, nullptr, 0)))
+          +    {
+          +        rs->TextureRelease(id);
+          +        return -1;
+          +    }
+          +    const bool validOutput = lock.pBits && lock.Pitch >= static_cast<int>(width * sizeof(uint16_t));
+          +    if (validOutput)
+          +        for (unsigned y = 0; y < height * 2; ++y)
+          +            std::memcpy(static_cast<char *>(lock.pBits) + y * lock.Pitch,
+          +                        pixels.data() + y * width, width * sizeof(uint16_t));
+          +    if (FAILED(output->UnlockRect(0)) || !validOutput)
+          +    {
+          +        rs->TextureRelease(id);
+          +        return -1;
+          +    }
+          +    return id;
+          +}
+          +}
+           
+           // ============================================================================================
+           // Collision data
+          @@ -506,6 +615,7 @@
+               std::string name = "WorldMap\\Interfaces\\";
+               name += texName;
+               icons.texture = wdmObjects->rs->TextureCreate(name.c_str());
+          +    recognitionTexture = CreateRecognitionFlags(wdmObjects->rs, icons.texture, icons.frames, icons.num);
+               // Dimensions uv
+               const float tw = icons.w * icons.frames;
+               const float th = icons.h * icons.num;
+          @@ -610,6 +720,9 @@
+               {
+                   wdmObjects->rs->TextureRelease(icons.texture);
+               }
+          +    if (recognitionTexture >= 0)
+          +        wdmObjects->rs->TextureRelease(recognitionTexture);
+          +    recognitionTexture = -1;
+               memset(&icons, 0, sizeof(icons));
+               icons.texture = -1;
+           }
+          @@ -784,53 +897,16 @@
+           {
+               if (!rs || !HasNationFlag(icon) || width <= 0.f || height <= 0.f)
+                   return;
+          -    // BNH nations_init.c sets FlagIdx to FRANCE (1) and SPAIN (2).
+          -    // Both harbor labels and ship encounters call this shared renderer.
+          -    // These are map-only recognition colors, not historical ship ensigns.
+          -    if (icon == 1 || icon == 2)
+          -    {
+          -        const uint32_t alpha = color & 0xff000000u;
+          -        const float border = std::min(width, height) * 0.055f;
+          -        const float l = x + border, r = x + width - border;
+          -        const float t = y + border, b = y + height - border;
+          -        struct V { float x, y, z, rhw; uint32_t color; };
+          -        V verts[42]{};
+          -        int count = 0;
+          -        const auto rect = [&](float left, float top, float right, float bottom, uint32_t rgb) {
+          -            const uint32_t c = alpha | rgb;
+          -            const V a{left, top, 0.f, 0.5f, c}, b1{left, bottom, 0.f, 0.5f, c},
+          -                    c1{right, top, 0.f, 0.5f, c}, d{right, bottom, 0.f, 0.5f, c};
+          -            verts[count++] = a;  verts[count++] = b1; verts[count++] = c1;
+          -            verts[count++] = c1; verts[count++] = b1; verts[count++] = d;
+          -        };
+          -        // Non-overlapping edge fills avoid doubled alpha on fading markers.
+          -        // Use the full icon rectangle so the town text and relation mark keep their offsets.
+          -        rect(x, y, x + width, t, 0x001d242au);
+          -        rect(x, b, x + width, y + height, 0x001d242au);
+          -        rect(x, t, l, b, 0x001d242au);
+          -        rect(r, t, x + width, b, 0x001d242au);
+          -        if (icon == 1)
+          -        {
+          -            const float one = l + (r - l) / 3.f, two = l + (r - l) * 2.f / 3.f;
+          -            rect(l, t, one, b, 0x001d53b7u);
+          -            rect(one, t, two, b, 0x00fff5e3u);
+          -            rect(two, t, r, b, 0x00e52c3eu);
+          -        }
+          -        else
+          -        {
+          -            const float one = t + (b - t) * 0.25f, two = t + (b - t) * 0.75f;
+          -            rect(l, t, r, one, 0x00cf2535u);
+          -            rect(l, one, r, two, 0x00ffd238u);
+          -            rect(l, two, r, b, 0x00cf2535u);
+          -        }
+          -        rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
+          -                            count / 3, verts, sizeof(V), "battle_only_color");
+          -        return;
+          -    }
+          -    rs->TextureSet(0, icons.texture);
+          -    rs->TextureSet(1, icons.texture);
+          +    // Use the exact same blend shader and fading as all other nations.
+          +    // Fall back to the original animated atlas if the private texture could
+          +    // not be created; never replace it with a flat colored rectangle.
+          +    const bool recolored = recognitionTexture >= 0 && (icon == 1 || icon == 2);
+          +    const int32_t texture = recolored ? recognitionTexture : icons.texture;
+          +    rs->TextureSet(0, texture);
+          +    rs->TextureSet(1, texture);
+               rs->SetRenderState(D3DRS_TEXTUREFACTOR, static_cast<uint32_t>(icons.blend));
+          -    const float topV = icon * icons.v, bottomV = topV + icons.v;
+          +    const float topV = recolored ? (icon - 1) * .5f : icon * icons.v;
+          +    const float bottomV = topV + (recolored ? .5f : icons.v);
+               const float leftU = icons.f[0], nextU = icons.f[1];
+               struct Vertex
+               {
+          --- a/src/libs/worldmap/src/wdm_islands.h
+          +++ b/src/libs/worldmap/src/wdm_islands.h
+          @@ -152,6 +152,7 @@
+               std::vector<Font> fonts;
+               // Images
+               Icons icons;
+          +    int32_t recognitionTexture = -1;
+               // Labels registered for rendering
+               std::vector<int32_t> labelSort;
+               // Merchant destinations
+          --- a/src/libs/worldmap/src/wdm_player_ship.cpp
+          +++ b/src/libs/worldmap/src/wdm_player_ship.cpp
+          @@ -251,6 +251,29 @@
+               }
+           }
+           
+          +namespace
+          +{
+          +void ResetSkippedEncounterForManualExit(int32_t encounter)
+          +{
+          +    // BNH's automatic encounter handler ignores SkipEshipIndex. An explicit
+          +    // player request to enter sea must re-open the normal encounter dialog
+          +    // rather than being swallowed by that persistent skip marker.
+          +    auto *index = static_cast<VDATA *>(core.GetScriptVariable("nMainCharacterIndex"));
+          +    auto *characters = static_cast<VDATA *>(core.GetScriptVariable("Characters"));
+          +    if (!index || !characters)
+          +        return;
+          +    const auto mainIndex = index->GetInt();
+          +    if (mainIndex < 0 || static_cast<uint32_t>(mainIndex) >= characters->GetElementsNum())
+          +        return;
+          +    auto *main = characters->GetAClass(static_cast<uint32_t>(mainIndex));
+          +    if (!main)
+          +        return;
+          +    auto *skip = main->GetAttributeClass("SkipEshipIndex");
+          +    if (skip && skip->GetAttributeAsDword() == static_cast<uint32_t>(encounter))
+          +        main->DeleteAttributeClassX(skip);
+          +}
+          +}
+          +
+           bool WdmPlayerShip::ExitFromMap()
+           {
+               // looking for selected
+          @@ -276,6 +299,7 @@
+                   return false;
+               if (wdmObjects->enemyShip->attack)
+                   wdmObjects->enemyShip->attack->isSelect = true;
+          +    ResetSkippedEncounterForManualExit(found);
+               core.Event("WorldMap_ShipEncounter", "fffl", mtx.Pos().x, mtx.Pos().z, ay, found);
+               return true;
+           }
+          --- a/src/libs/worldmap/src/world_map.cpp
+          +++ b/src/libs/worldmap/src/world_map.cpp
+          @@ -634,9 +634,8 @@
+               }
+               if (!wdmObjects->isPause)
+               {
+          -        CONTROL_STATE cs;
+          -        core.Controls->GetControlState("WMapCancel", cs);
+          -        if (cs.state == CST_ACTIVATED)
+          +        CONTROL_STATE cs{};
+          +        if (core.Controls->GetControlState("WMapCancel", cs) && cs.state == CST_ACTIVATED)
+                   {
+                       if (wdmObjects->playerShip)
+                       {
+          STORM_MAP_EXIT_FLAGS_V40_PATCH
+          git apply --check "$RUNNER_TEMP/map-exit-flags-v40.patch"
+          git apply "$RUNNER_TEMP/map-exit-flags-v40.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -7168,6 +7439,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v39.1-Windows-x64
+          name: BNH-Schusssektoren-v40-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

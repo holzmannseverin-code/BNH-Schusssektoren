@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V36 - Geschwindigkeitsmesser
+name: BNH Schusssektoren V39 - Seezoom und Zielpfeil
 
 on:
   workflow_dispatch:
@@ -6394,6 +6394,748 @@ jobs:
           git apply --check "$RUNNER_TEMP/speedometer-icon-v36.patch"
           git apply "$RUNNER_TEMP/speedometer-icon-v36.patch"
 
+      - name: Flaggschiffsektoren und einheitliche Kartenflaggen V37
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/recognition-v37.patch" <<'STORM_RECOGNITION_V37_PATCH'
+          --- a/src/libs/sea_ai/src/ai_ship_cannon_controller.cpp
+          +++ b/src/libs/sea_ai/src/ai_ship_cannon_controller.cpp
+          @@ -763,15 +763,15 @@
+           
+               if (!debugDrawToggle)
+               {
+          -        // Normal gameplay: independent live sectors for each player ship.
+          -        // Foreign friendly, neutral and enemy ships do not draw sectors.
+          +        // Normal gameplay: render sectors only for the player-controlled flagship.
+          +        // Companion, friendly, neutral and enemy ships retain their combat logic.
+                   auto *const ship = GetAIShip();
+                   if (!ship || !ship->GetACharacter() || ship->isDead() || !AIHelper::pRS)
+                       return;
+           
+                   const auto &settings = cannon_sector_render::GetSettings();
+                   if (!settings.enabled || settings.opacity == 0 ||
+          -            !IsPlayerFleetShip(ship, settings.companionSectors))
+          +            !ship->isMainCharacter())
+                       return;
+           
+                   const bool waterMask = settings.waterMask && cannon_sector_render::HasWaterStencil(AIHelper::pRS);
+          --- a/src/libs/battle_interface/src/sea/battle_navigator.h
+          +++ b/src/libs/battle_interface/src/sea/battle_navigator.h
+          @@ -153,6 +153,7 @@
+               // textures
+               int32_t m_idCompasTex{-1};     // compass
+               int32_t m_idSpeedTex{-1};      // ship speed and wind
+          +    int32_t m_idCompassSpeedIcon{-1}; // shared spyglass speed pictogram
+               int32_t m_idCannonTex{-1};     // cannon charge
+               int32_t m_idEmptyTex{-1};      // empty space for speed and charge
+               int32_t m_idIslandTexture{-1}; // Isle
+          --- a/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          @@ -157,8 +157,12 @@
+                       char text[48]{};
+                       snprintf(text, sizeof(text), "%.1f", value);
+                       const float halfWidth = static_cast<float>(rs->StringWidth(text, m_speedFont, m_fFontScale)) * 0.5f;
+          -            compass_hud_icons::Draw(rs, icon, x - halfWidth, x + halfWidth,
+          -                                    static_cast<float>(m_ySpeedShow), fontHeight);
+          +            // Match the exact sail pictogram already used by the spyglass.
+          +            if (icon != compass_hud_icons::Icon::Ship ||
+          +                !compass_hud_icons::DrawShipSpeed(rs, m_idCompassSpeedIcon, x - halfWidth, x + halfWidth,
+          +                                                   static_cast<float>(m_ySpeedShow), fontHeight))
+          +                compass_hud_icons::Draw(rs, icon, x - halfWidth, x + halfWidth,
+          +                                        static_cast<float>(m_ySpeedShow), fontHeight);
+                       rs->ExtPrint(m_speedFont, 0xFFFFFFFF, 0, PR_ALIGN_CENTER, true, m_fFontScale,
+                                    0, 0, x, m_ySpeedShow, "%s", text);
+                   };
+          @@ -498,6 +502,9 @@
+                   m_idSpeedTex = -1;
+               else
+                   m_idSpeedTex = rs->TextureCreate(tmpstr);
+          +    // Use the existing game's atlas, not a new icon or resource file.
+          +    if (m_idCompassSpeedIcon < 0)
+          +        m_idCompassSpeedIcon = rs->TextureCreate("battle_interface\\list_icon2.tga");
+           
+               tmpstr = BIUtils::GetStringFromAttr(pARoot, "cannonsTexture", nullptr);
+               if (tmpstr == nullptr)
+          @@ -1084,6 +1091,7 @@
+               // textures
+               TEXTURE_RELEASE(rs, m_idCompasTex);
+               TEXTURE_RELEASE(rs, m_idSpeedTex);
+          +    TEXTURE_RELEASE(rs, m_idCompassSpeedIcon);
+               TEXTURE_RELEASE(rs, m_idCannonTex);
+               TEXTURE_RELEASE(rs, m_idEmptyTex);
+               TEXTURE_RELEASE(rs, m_idIslandTexture);
+          --- a/src/libs/battle_interface/include/compass_hud_icons.h
+          +++ b/src/libs/battle_interface/include/compass_hud_icons.h
+          @@ -7,8 +7,8 @@
+           #include "bi_defines.h"
+           
+           // Small original, resolution-aware HUD pictograms. Immediate-mode vertices
+          -// reuse the existing battle UI technique; there are no new texture handles,
+          -// font glyphs, GPU resources, or device-reset hooks.
+          +// reuse the existing battle UI technique. Only the ship-speed icon reuses
+          +// the navigator-owned game atlas; the original fallback is procedural.
+           namespace compass_hud_icons
+           {
+           enum class Icon { Wind, Ship, Cannon };
+          @@ -38,6 +38,30 @@
+               if (x < 0.f || x + size > screenWidth)
+                   return {};
+               return {x, y, size};
+          +}
+          +
+          +// Same texture coordinates as PROGRAM/BATTLE_INTERFACE/ispyglass.c.
+          +// The caller owns and releases the atlas handle with the other navigator textures.
+          +inline bool DrawShipSpeed(VDX9RENDER *rs, int32_t texture, float left, float right,
+          +                          float top, float fontHeight)
+          +{
+          +    if (!rs || texture < 0)
+          +        return false;
+          +    const auto screen = rs->GetScreenSize();
+          +    const auto p = Locate(left, right, top, fontHeight,
+          +                          static_cast<float>(screen.x), static_cast<float>(screen.y));
+          +    if (p.size <= 0.f)
+          +        return false;
+          +    const BI_ONETEXTURE_VERTEX verts[4] = {
+          +        {CVECTOR(p.x,          p.y,          1.f), 0.5f, .25f,  .25f},
+          +        {CVECTOR(p.x,          p.y + p.size, 1.f), 0.5f, .25f,  .375f},
+          +        {CVECTOR(p.x + p.size, p.y,          1.f), 0.5f, .375f, .25f},
+          +        {CVECTOR(p.x + p.size, p.y + p.size, 1.f), 0.5f, .375f, .375f}
+          +    };
+          +    rs->TextureSet(0, texture);
+          +    rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, BI_ONETEX_VERTEX_FORMAT, 2,
+          +                        verts, sizeof(BI_ONETEXTURE_VERTEX), "battle_rectangle");
+          +    return true;
+           }
+           
+           inline void Draw(VDX9RENDER *rs, Icon icon, float left, float right,
+          --- a/src/libs/worldmap/src/wdm_islands.cpp
+          +++ b/src/libs/worldmap/src/wdm_islands.cpp
+          @@ -784,6 +784,49 @@
+           {
+               if (!rs || !HasNationFlag(icon) || width <= 0.f || height <= 0.f)
+                   return;
+          +    // BNH nations_init.c sets FlagIdx to FRANCE (1) and SPAIN (2).
+          +    // Both harbor labels and ship encounters call this shared renderer.
+          +    // These are map-only recognition colors, not historical ship ensigns.
+          +    if (icon == 1 || icon == 2)
+          +    {
+          +        const uint32_t alpha = color & 0xff000000u;
+          +        const float border = std::min(width, height) * 0.055f;
+          +        const float l = x + border, r = x + width - border;
+          +        const float t = y + border, b = y + height - border;
+          +        struct V { float x, y, z, rhw; uint32_t color; };
+          +        V verts[42]{};
+          +        int count = 0;
+          +        const auto rect = [&](float left, float top, float right, float bottom, uint32_t rgb) {
+          +            const uint32_t c = alpha | rgb;
+          +            const V a{left, top, 0.f, 0.5f, c}, b1{left, bottom, 0.f, 0.5f, c},
+          +                    c1{right, top, 0.f, 0.5f, c}, d{right, bottom, 0.f, 0.5f, c};
+          +            verts[count++] = a;  verts[count++] = b1; verts[count++] = c1;
+          +            verts[count++] = c1; verts[count++] = b1; verts[count++] = d;
+          +        };
+          +        // Non-overlapping edge fills avoid doubled alpha on fading markers.
+          +        // Use the full icon rectangle so the town text and relation mark keep their offsets.
+          +        rect(x, y, x + width, t, 0x001d242au);
+          +        rect(x, b, x + width, y + height, 0x001d242au);
+          +        rect(x, t, l, b, 0x001d242au);
+          +        rect(r, t, x + width, b, 0x001d242au);
+          +        if (icon == 1)
+          +        {
+          +            const float one = l + (r - l) / 3.f, two = l + (r - l) * 2.f / 3.f;
+          +            rect(l, t, one, b, 0x001d53b7u);
+          +            rect(one, t, two, b, 0x00fff5e3u);
+          +            rect(two, t, r, b, 0x00e52c3eu);
+          +        }
+          +        else
+          +        {
+          +            const float one = t + (b - t) * 0.25f, two = t + (b - t) * 0.75f;
+          +            rect(l, t, r, one, 0x00cf2535u);
+          +            rect(l, one, r, two, 0x00ffd238u);
+          +            rect(l, two, r, b, 0x00cf2535u);
+          +        }
+          +        rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
+          +                            count / 3, verts, sizeof(V), "battle_only_color");
+          +        return;
+          +    }
+               rs->TextureSet(0, icons.texture);
+               rs->TextureSet(1, icons.texture);
+               rs->SetRenderState(D3DRS_TEXTUREFACTOR, static_cast<uint32_t>(icons.blend));
+          STORM_RECOGNITION_V37_PATCH
+          git apply --check "$RUNNER_TEMP/recognition-v37.patch"
+          git apply "$RUNNER_TEMP/recognition-v37.patch"
+
+      - name: Schiffsklassen in Flotte und Zielauswahl V38
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/ship-class-badges-v38.patch" <<'STORM_SHIP_CLASS_BADGES_V38_PATCH'
+          --- /dev/null
+          +++ b/src/libs/battle_interface/include/ship_class_badge.h
+          @@ -0,0 +1,67 @@
+          +#pragma once
+          +
+          +#include <algorithm>
+          +#include <cmath>
+          +#include <cstdint>
+          +#include <string>
+          +
+          +#include "bi_defines.h"
+          +
+          +// Draw only inside the ship portrait. Use the existing UI font and
+          +// immediate-mode rendering; no new textures, assets or device state.
+          +namespace ship_class_badge
+          +{
+          +inline bool Valid(int32_t shipClass)
+          +{
+          +    return shipClass >= 1 && shipClass <= 8;
+          +}
+          +
+          +inline void Draw(VDX9RENDER *rs, int32_t font, int32_t shipClass,
+          +                 float left, float top, float right, float bottom)
+          +{
+          +    if (!rs || font < 0 || !Valid(shipClass) ||
+          +        !std::isfinite(left) || !std::isfinite(top) ||
+          +        !std::isfinite(right) || !std::isfinite(bottom))
+          +        return;
+          +    const auto screen = rs->GetScreenSize();
+          +    const float side = std::min(right - left, bottom - top);
+          +    if (side < 24.f || left < 0.f || top < 0.f ||
+          +        right > static_cast<float>(screen.x) || bottom > static_cast<float>(screen.y))
+          +        return;
+          +    const float fontHeight = static_cast<float>(rs->CharHeight(font));
+          +    if (fontHeight <= 0.f)
+          +        return;
+          +
+          +    const float height = std::min(side * .24f, 27.f);
+          +    const float scale = height / fontHeight;
+          +    const float margin = std::max(2.f, side * .025f);
+          +    const float padding = std::max(2.f, height * .16f);
+          +    const float maxWidth = side * .72f - 2.f * padding;
+          +    std::string text = "Kl. " + std::to_string(shipClass);
+          +    float width = static_cast<float>(rs->StringWidth(text.c_str(), font, scale));
+          +    // On very small portraits, preserve a readable number instead of clipping.
+          +    if (width > maxWidth)
+          +    {
+          +        text = std::to_string(shipClass);
+          +        width = static_cast<float>(rs->StringWidth(text.c_str(), font, scale));
+          +    }
+          +    if (width <= 0.f || width > maxWidth)
+          +        return;
+          +
+          +    // Top-right corner: flags, arrows and hull/sail/crew bars stay visible.
+          +    const float r = right - margin, l = r - width - 2.f * padding;
+          +    const float t = top + margin, b = t + height + 2.f * padding;
+          +    if (l < left || b > bottom)
+          +        return;
+          +    const uint32_t color = 0xe61a1c22u;
+          +    const BI_COLORONLY_VERTEX verts[4] = {
+          +        {CVECTOR(l, t, 1.f), 0.5f, color}, {CVECTOR(l, b, 1.f), 0.5f, color},
+          +        {CVECTOR(r, t, 1.f), 0.5f, color}, {CVECTOR(r, b, 1.f), 0.5f, color}
+          +    };
+          +    rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, BI_COLORONLY_VERTEX_FORMAT, 2,
+          +                        verts, sizeof(BI_COLORONLY_VERTEX), "battle_only_color");
+          +    rs->ExtPrint(font, 0xffffe8b5u, 0, PR_ALIGN_CENTER, true, scale, 0, 0,
+          +                 static_cast<int32_t>(std::lround((l + r) * .5f)),
+          +                 static_cast<int32_t>(std::lround(t + padding)), "%s", text.c_str());
+          +}
+          +}
+          --- a/src/libs/battle_interface/src/battle_command.h
+          +++ b/src/libs/battle_interface/src/battle_command.h
+          @@ -72,6 +72,7 @@
+               struct UsedCommand
+               {
+                   int32_t nCharIndex;
+          +        int32_t nShipClass = -1; // set only for actual ship targets
+                   std::string sCommandName;
+                   int32_t nTargetIndex;
+                   std::string sLocName;
+          @@ -98,6 +99,13 @@
+               bool m_bActive;
+           
+               std::vector<UsedCommand> m_aUsedCommand;
+          +    // Keep the exact visible rectangles, including skipped invalid icons and scrolling.
+          +    struct VisibleShipClass
+          +    {
+          +        RECT rect;
+          +        int32_t shipClass;
+          +    };
+          +    std::vector<VisibleShipClass> m_visibleShipClasses;
+               int32_t m_nStartUsedCommandIndex;
+               int32_t m_nSelectedCommandIndex;
+               int32_t m_nIconShowMaxQuantity;
+          --- a/src/libs/battle_interface/src/battle_command.cpp
+          +++ b/src/libs/battle_interface/src/battle_command.cpp
+          @@ -1,5 +1,6 @@
+           #include "battle_command.h"
+           #include "bottom_hud_scale.h"
+          +#include "ship_class_badge.h"
+           
+           #include <algorithm>
+           #include "bi_utils.h"
+          @@ -58,6 +59,12 @@
+               }
+               if (m_pImgRender)
+                   m_pImgRender->Render();
+          +
+          +    if (m_bActive)
+          +        for (const auto &badge : m_visibleShipClasses)
+          +            ship_class_badge::Draw(m_pRS, m_NoteFontID, badge.shipClass,
+          +                                  static_cast<float>(badge.rect.left), static_cast<float>(badge.rect.top),
+          +                                  static_cast<float>(badge.rect.right), static_cast<float>(badge.rect.bottom));
+           
+               if (!m_NoteText.empty())
+                   m_pRS->ExtPrint(m_NoteFontID, m_NoteFontColor, 0, PR_ALIGN_CENTER, true, m_NoteFontScale, 0, 0, m_NotePos.x,
+          @@ -539,6 +546,7 @@
+               RECT rPos;
+           
+               m_pImgRender->ReleaseAllImages();
+          +    m_visibleShipClasses.clear();
+           
+               if (!m_bActive)
+               {
+          @@ -563,6 +571,7 @@
+               for (auto n = m_nStartUsedCommandIndex; n < m_aUsedCommand.size() && i < m_nIconShowMaxQuantity; n++)
+               {
+                   GetCurrentPos(i, rPos);
+          +        const int32_t slot = i;
+                   AdditiveIconAdd(.5f * (rPos.left + rPos.right), static_cast<float>(rPos.bottom), m_aUsedCommand[n].aAddPicList);
+                   if (n == m_nSelectedCommandIndex)
+                   {
+          @@ -588,6 +597,10 @@
+                           i += ClockIconAdd(m_aUsedCommand[n].nNormPictureIndex, m_aUsedCommand[n].nCooldownPictureIndex,
+                                             m_aUsedCommand[n].nTextureIndex, rPos, m_aUsedCommand[n].fCooldownFactor);
+                   }
+          +        // IconAdd/ClockIconAdd return one only if the picture was actually shown.
+          +        // Do not advance class labels independently of the visible command slots.
+          +        if (i > slot && ship_class_badge::Valid(m_aUsedCommand[n].nShipClass))
+          +            m_visibleShipClasses.push_back({rPos, m_aUsedCommand[n].nShipClass});
+               }
+           
+               // add bottom / top arrows for the command list
+          --- a/src/libs/battle_interface/src/sea/battle_ship_command.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_ship_command.cpp
+          @@ -5,6 +5,7 @@
+           #include "island_descr.h"
+           #include "shared/battle_interface/msg_control.h"
+           #include "ships_list.h"
+          +#include "ship_class_badge.h"
+           
+           BIShipCommandList::BIShipCommandList(entid_t eid, ATTRIBUTES *pA, VDX9RENDER *rs) : BICommandList(eid, pA, rs)
+           {
+          @@ -164,14 +165,27 @@
+                   selZ = selShip->pShip->GetPos().z;
+               }
+           
+          +    // Fetch the class once, when an actual ship icon joins the command list.
+          +    // Other command, fort and land entries keep their default -1.
+          +    const auto markShipClass = [this](int32_t characterIndex) {
+          +        if (characterIndex < 0 || m_aUsedCommand.empty())
+          +            return;
+          +        if (auto *data = core.Event("evntGetCharacterShipClass", "l", characterIndex))
+          +        {
+          +            const int32_t cls = data->GetInt();
+          +            if (ship_class_badge::Valid(cls))
+          +                m_aUsedCommand.back().nShipClass = cls;
+          +        }
+          +    };
+               auto *main_sd = g_ShipList.GetMainCharacterShip();
+          -    if (bMyShip && main_sd != selShip)
+          +    if (bMyShip && main_sd && main_sd != selShip)
+               {
+                   n = AddToIconList(main_sd->textureNum, main_sd->pictureNum, main_sd->selectPictureNum, -1,
+                                     main_sd->characterIndex, nullptr, -1, nullptr, main_sd->pAttr->GetAttribute("name"));
+                   if (n > 0)
+                   {
+                       retVal += n;
+          +            markShipClass(main_sd->characterIndex);
+                       AddFlagPictureToIcon(main_sd->characterIndex);
+                   }
+               }
+          @@ -204,6 +218,7 @@
+                           if (n > 0)
+                           {
+                               retVal += n;
+          +                    markShipClass(sd->characterIndex);
+                               AddFlagPictureToIcon(sd->characterIndex);
+                           }
+                       }
+          --- a/src/libs/battle_interface/src/sea/battle_ship_sign.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_ship_sign.cpp
+          @@ -1,5 +1,6 @@
+           #include "battle_ship_sign.h"
+           #include "bottom_hud_scale.h"
+          +#include "ship_class_badge.h"
+           
+           #include <algorithm>
+           #include <array>
+          @@ -234,6 +235,21 @@
+                   }
+               }
+           
+          +    // Use the already-collected class for each fleet ship. The badge follows
+          +    // the same portrait geometry as the scaled three-bar fleet layout.
+          +    for (int32_t n = 0; n < m_nShipQuantity; ++n)
+          +    {
+          +        const auto center = m_Ship[n].pntPos + m_pntShipOffset;
+          +        const auto size = FleetSize(m_pntShipIconSize);
+          +        const float screenBottom = static_cast<float>(m_pRS->GetScreenSize().y);
+          +        ship_class_badge::Draw(m_pRS, m_idShipNameFont >= 0 ? m_idShipNameFont : m_idSailorFont,
+          +                              m_Ship[n].nShipClass,
+          +                              bottom_hud::X(center.x - size.x * .5f),
+          +                              bottom_hud::Y(center.y - size.y * .5f, screenBottom),
+          +                              bottom_hud::X(center.x + size.x * .5f),
+          +                              bottom_hud::Y(center.y + size.y * .5f, screenBottom));
+          +    }
+          +
+               if (m_pCommandList)
+                   m_pCommandList->Draw();
+           }
+          @@ -937,6 +953,6 @@
+           {
+               VDATA *pVDat = core.Event("evntGetCharacterShipClass", "l", nCharIdx);
+               if (!pVDat)
+          -        return 1;
+          +        return -1; // unknown class, never invent a class-1 ship
+               return pVDat->GetInt();
+           }
+          STORM_SHIP_CLASS_BADGES_V38_PATCH
+          git apply --check "$RUNNER_TEMP/ship-class-badges-v38.patch"
+          git apply "$RUNNER_TEMP/ship-class-badges-v38.patch"
+
+      - name: Erweiterter Seezoom und mastnaher Zielpfeil V39
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/sea-camera-and-target-v39.patch" <<'STORM_SEA_CAMERA_TARGET_V39_PATCH'
+          --- a/src/libs/sea_cameras/src/ship_camera.cpp
+          +++ b/src/libs/sea_cameras/src/ship_camera.cpp
+          @@ -4,12 +4,38 @@
+           
+           #include "math_inlines.h"
+           
+          +#include <algorithm>
+          +#include <cmath>
+          +
+           #define SCMR_BOXSCALE_X 1.6f
+           #define SCMR_BOXSCALE_Y 1.3f
+           #define SCMR_BOXSCALE_Z 1.4f
+           
+          +namespace
+          +{
+          +constexpr float kMaxZoom = 2.0f;
+          +
+          +// Legacy BNH script initializes Distance to 69, although the engine used
+          +// a normalized 0..1 zoom. Keep its old starting view at 1, and reserve
+          +// the added 1..2 interval for explicit player-controlled zooming.
+          +float RestoreZoom(float value)
+          +{
+          +    if (!std::isfinite(value) || value > kMaxZoom)
+          +        return 1.f;
+          +    return std::max(value, 0.f);
+          +}
+          +
+          +float ExpandedAxis(float nearAxis, float oldFarAxis, float zoom)
+          +{
+          +    const float normal = std::min(zoom, 1.f);
+          +    const float extra = std::max(zoom - 1.f, 0.f);
+          +    return nearAxis + normal * (oldFarAxis - nearAxis) + extra * oldFarAxis;
+          +}
+          +}
+          +
+           SHIP_CAMERA::SHIP_CAMERA()
+          -    : fDistanceDlt(0.0f)
+          +    : fDistance(1.0f)
+          +    , fDistanceDlt(0.0f)
+               , fDistanceInertia(15.0f)
+               , fAngleXDlt(0.0f)
+               , fAngleXInertia(12.0f)
+          @@ -88,10 +114,7 @@
+                   fKInert = 1.0f;
+               fDistanceDlt += (fSensivityDistanceDlt - fDistanceDlt) * fKInert;
+               fDistance += fSpeed * fDistanceDlt;
+          -    if (fDistance > 1.0f)
+          -        fDistance = 1.0f;
+          -    if (fDistance < 0.0f)
+          -        fDistance = 0.0f;
+          +    fDistance = std::clamp(fDistance, 0.0f, kMaxZoom);
+           
+               // Rotate
+               core.Controls->GetControlState("ShipCamera_Turn_H", cs);
+          @@ -136,10 +159,11 @@
+               boxSize.z += realBoxSize.y;
+           
+               const auto maxRad = boxSize.z * 2.0f;
+          -    // Semi-axes of the ellipsoid along which the camera moves
+          -    a = boxSize.x * 1.2f + fDistance * (maxRad - boxSize.x * 1.2f);     // x
+          -    b = boxSize.y * 1.5f + fDistance * (70.0f - boxSize.y * 1.5f);  // y
+          -    c = boxSize.z * 1.2f + fDistance * (maxRad - boxSize.z * 1.2f); // z
+          +    // Retain every original camera distance through zoom 1. Beyond it,
+          +    // smoothly extend each far axis up to twice its former maximum.
+          +    a = ExpandedAxis(boxSize.x * 1.2f, maxRad, fDistance);
+          +    b = ExpandedAxis(boxSize.y * 1.5f, 70.0f, fDistance);
+          +    c = ExpandedAxis(boxSize.z * 1.2f, maxRad, fDistance);
+               // Find the position of the camera on the ellipsoid
+               vCenter.y += 0.5f * boxSize.y;
+               CVECTOR vPos;
+          @@ -158,7 +182,7 @@
+                   vPos.z = c * cosf(vAng.y);
+               }
+               vPos = CMatrix(CVECTOR(0.0f, fModelAy, 0.0f), vCenter) * vPos;
+          -    vCenter.y += fDistance * 2.0f * boxSize.y;
+          +    vCenter.y += std::min(fDistance, 1.f) * 2.0f * boxSize.y;
+               vCenter.y = std::min(vCenter.y, boxSize.y);
+               if (vAng.x > 0.0f)
+                   vCenter.y += realBoxSize.y * vAng.x * 6.0f;
+          @@ -210,7 +234,7 @@
+               if (*pAttr == "MinDistance")
+                   fMinDistance = pAttr->GetAttributeAsFloat();
+               if (*pAttr == "Distance")
+          -        fDistance = pAttr->GetAttributeAsFloat();
+          +        fDistance = RestoreZoom(pAttr->GetAttributeAsFloat());
+               if (*pAttr == "InvertMouseX")
+                   fInvertMouseX = pAttr->GetAttributeAsFloat();
+               if (*pAttr == "InvertMouseY")
+          @@ -367,7 +391,7 @@
+           
+               fMinHeightOnSea = pSL->LoadFloat();
+               fMaxHeightOnShip = pSL->LoadFloat();
+          -    fDistance = pSL->LoadFloat();
+          +    fDistance = RestoreZoom(pSL->LoadFloat());
+               fMaxDistance = pSL->LoadFloat();
+               fMinDistance = pSL->LoadFloat();
+               fDistanceDlt = pSL->LoadFloat();
+          --- a/src/libs/battle_interface/src/sea/ship_pointer.h
+          +++ b/src/libs/battle_interface/src/sea/ship_pointer.h
+          @@ -32,7 +32,7 @@
+               }
+           
+             protected:
+          -    void UpdateShipPointer() const;
+          +    bool UpdateShipPointer(const VAI_OBJBASE &ship) const;
+               VAI_OBJBASE *FindShipByChrIndex(int32_t chrIdx) const;
+           
+               bool m_bVisible;
+          @@ -50,5 +50,5 @@
+               float m_fShiftHSize;
+               float m_fShiftTop;
+           
+          -    VAI_OBJBASE *m_pShip;
+          +    int32_t m_nSelectedShipIndex = -1; // resolve a live ship for every update
+           };
+          --- a/src/libs/battle_interface/src/sea/ship_pointer.cpp
+          +++ b/src/libs/battle_interface/src/sea/ship_pointer.cpp
+          @@ -7,8 +7,65 @@
+           #include "shared/battle_interface/msg_control.h"
+           #include "ship_base.h"
+           
+          +#include <algorithm>
+          +#include <cmath>
+          +
+           // define the vertices
+           #define SPV_FORMAT (D3DFVF_XYZ | D3DFVF_TEX1 | D3DFVF_TEXTUREFORMAT2)
+          +
+          +namespace
+          +{
+          +// Measure the highest visible model part in WORLD coordinates. Unlike
+          +// vRealBoxSize.y, a bounding-box span is not the height above sea level:
+          +// it includes the underwater hull and does not follow a falling mast.
+          +bool FinitePoint(const CVECTOR &p)
+          +{
+          +    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+          +}
+          +
+          +void MeasureModelTop(const NODE *node, CVECTOR &top, bool &found, int depth = 0)
+          +{
+          +    if (!node || depth > 64)
+          +        return;
+          +    if (node->geo && (node->flags & NODE::VISIBLE))
+          +    {
+          +        GEOS::INFO info{};
+          +        node->geo->GetInfo(info);
+          +        const CVECTOR center(info.boxcenter.x, info.boxcenter.y, info.boxcenter.z);
+          +        const CVECTOR half(info.boxsize.x * .5f, info.boxsize.y * .5f, info.boxsize.z * .5f);
+          +        if (FinitePoint(center) && FinitePoint(half) &&
+          +            half.x >= 0.f && half.y >= 0.f && half.z >= 0.f)
+          +        {
+          +            const CMatrix &matrix = node->glob_mtx;
+          +            const CVECTOR worldCenter = matrix * center;
+          +            // The transformed half extents give the actual upper bound even
+          +            // while the ship rolls. Center the arrow above that model part.
+          +            CVECTOR candidate = matrix * (center + CVECTOR(0.f, half.y, 0.f));
+          +            candidate.y = worldCenter.y + std::abs(matrix.Vx().y) * half.x +
+          +                          std::abs(matrix.Vy().y) * half.y + std::abs(matrix.Vz().y) * half.z;
+          +            if (FinitePoint(candidate) && (!found || candidate.y > top.y))
+          +            {
+          +                top = candidate;
+          +                found = true;
+          +            }
+          +        }
+          +    }
+          +    if (node->flags & NODE::VISIBLE_TREE)
+          +        for (const auto *child : node->next)
+          +            MeasureModelTop(child, top, found, depth + 1);
+          +}
+          +
+          +// The arrow's lower edge stays close to the mast, even as the billboard
+          +// scales to remain readable at distance. Keep only a gentle upward bob.
+          +float MastGap(float scale, float scriptTop, float amplitude, float phase)
+          +{
+          +    const float base = std::clamp(std::abs(scriptTop) * .075f, .5f, 1.5f);
+          +    const float extra = std::clamp(scale * .06f, 0.f, 1.f);
+          +    const float bob = std::clamp(std::abs(amplitude) * .2f, 0.f, .25f) *
+          +                      (1.f + std::sin(phase)) * .5f;
+          +    return base + extra + bob;
+          +}
+          +}
+           
+           struct SPV_VERTEX
+           {
+          @@ -73,16 +130,24 @@
+           
+           void SHIPPOINTER::Execute(uint32_t delta_time)
+           {
+          -    if (!m_bVisible)
+          -        return;
+          -
+          -    if (m_pShip != nullptr)
+          -    {
+          -        m_fShiftVal += m_fShiftSpeed * delta_time;
+          -        while (m_fShiftVal > PIm2)
+          -            m_fShiftVal -= PIm2;
+          -        UpdateShipPointer();
+          -    }
+          +    if (m_nSelectedShipIndex < 0)
+          +        return;
+          +
+          +    // Avoid retaining a pointer to a ship that can disappear during a fight,
+          +    // scene transition or target-list update.
+          +    auto *ship = FindShipByChrIndex(m_nSelectedShipIndex);
+          +    if (!ship)
+          +    {
+          +        m_bVisible = false;
+          +        m_nSelectedShipIndex = -1;
+          +        return;
+          +    }
+          +    m_fShiftVal += m_fShiftSpeed * delta_time;
+          +    if (!std::isfinite(m_fShiftVal))
+          +        m_fShiftVal = 0.f;
+          +    else if (std::abs(m_fShiftVal) > PIm2)
+          +        m_fShiftVal = std::fmod(m_fShiftVal, PIm2);
+          +    m_bVisible = UpdateShipPointer(*ship);
+           }
+           
+           void SHIPPOINTER::Realize(uint32_t delta_time) const
+          @@ -106,14 +171,10 @@
+               switch (message.Long())
+               {
+               case MSG_SP_CHANGESHIP: {
+          -        const auto chrIdx = message.Long();
+          -        m_pShip = FindShipByChrIndex(chrIdx);
+          -        if (m_pShip == nullptr)
+          -        {
+          -            m_bVisible = false;
+          +        m_nSelectedShipIndex = message.Long();
+          +        m_bVisible = false; // never render stale geometry from the previous target
+          +        if (m_nSelectedShipIndex < 0)
+                       return 0;
+          -        }
+          -        m_bVisible = true;
+                   m_bFriend = message.Long() != 0;
+                   m_fShiftVal = 0.f;
+                   m_fShiftSpeed = message.Float();
+          @@ -122,7 +183,6 @@
+                   m_fShiftHSize = message.Float();
+                   m_fShiftTop = message.Float();
+           
+          -        m_fShiftTop += static_cast<SHIP_BASE *>(m_pShip)->State.vRealBoxSize.y;
+               }
+               break;
+               }
+          @@ -130,37 +190,53 @@
+               return 0;
+           }
+           
+          -void SHIPPOINTER::UpdateShipPointer() const
+          -{
+          -    if (!m_bVisible)
+          -        return;
+          -    if (m_pShip == nullptr)
+          -        return;
+          +bool SHIPPOINTER::UpdateShipPointer(const VAI_OBJBASE &ship) const
+          +{
+          +    auto *model = ship.GetModel();
+          +    if (!model)
+          +        return false;
+          +    CVECTOR ourPos = ship.GetPos();
+          +    if (!FinitePoint(ourPos))
+          +        return false;
+          +    bool found = false;
+          +    MeasureModelTop(model->GetNode(0), ourPos, found);
+          +    if (!found)
+          +    {
+          +        // Conservative fallback if the model has no measurable visible part.
+          +        const float span = ship.GetRealBoxsize().y;
+          +        const float hull = ship.GetBoxsize().y;
+          +        if (!std::isfinite(span) || !std::isfinite(hull) || span <= 0.f)
+          +            return false;
+          +        ourPos.y += std::max(0.f, span - std::max(0.f, hull * .5f));
+          +    }
+          +
+          +    CVECTOR campos, camang;
+          +    float camper;
+          +    rs->GetCamera(campos, camang, camper);
+          +    if (!FinitePoint(campos) || !std::isfinite(camper) || camper <= 0.f)
+          +        return false;
+          +    const float distance = sqrtf(~(campos - ourPos));
+          +    if (!std::isfinite(distance))
+          +        return false;
+          +    const float k = std::max(1.f, camper * .05f * distance);
+          +    // Keep the existing arrow scale and texture, but remove the old 10-unit
+          +    // top offset plus the distance-scaled vertical lift.
+          +    ourPos.y += MastGap(k, m_fShiftTop, m_fShiftAmp, m_fShiftVal);
+          +    CVECTOR right = (campos - ourPos) ^ CVECTOR(0.f, 1.f, 0.f);
+          +    if (~right < 1e-6f)
+          +        right = CVECTOR(-cosf(camang.y), 0.f, sinf(camang.y));
+          +    const auto cvhorz = k * .5f * !right;
+          +    const CVECTOR cvvert = k * CVECTOR(0.f, 1.f, 0.f);
+           
+               auto *pv = static_cast<SPV_VERTEX *>(rs->LockVertexBuffer(m_idVBuf));
+          -    if (pv != nullptr)
+          -    {
+          -        CVECTOR campos, camang;
+          -        float camper;
+          -        rs->GetCamera(campos, camang, camper);
+          -
+          -        auto ourPos = m_pShip->GetPos() + CVECTOR(0.f, m_fShiftTop + m_fShiftAmp * sinf(m_fShiftVal), 0.f);
+          -        auto k = camper * .05f * sqrtf(~(campos - ourPos));
+          -        if (k < 1.f)
+          -            k = 1.f;
+          -
+          -        const auto cvhorz = k * .5f * !((campos - ourPos) ^ CVECTOR(0.f, 1.f, 0.f));
+          -        const CVECTOR cvvert = k * CVECTOR(0.f, 1.f, 0.f);
+          -
+          -        ourPos.y += k * 1.0f;
+          -
+          -        pv[0].pos = ourPos - cvhorz + cvvert;
+          -        pv[1].pos = ourPos - cvhorz;
+          -        pv[2].pos = ourPos + cvhorz + cvvert;
+          -        pv[3].pos = ourPos + cvhorz;
+          -
+          -        rs->UnLockVertexBuffer(m_idVBuf);
+          -    }
+          +    if (!pv)
+          +        return false;
+          +    pv[0].pos = ourPos - cvhorz + cvvert;
+          +    pv[1].pos = ourPos - cvhorz;
+          +    pv[2].pos = ourPos + cvhorz + cvvert;
+          +    pv[3].pos = ourPos + cvhorz;
+          +    rs->UnLockVertexBuffer(m_idVBuf);
+          +    return true;
+           }
+           
+           VAI_OBJBASE *SHIPPOINTER::FindShipByChrIndex(int32_t chrIdx) const
+          STORM_SEA_CAMERA_TARGET_V39_PATCH
+          git apply --check "$RUNNER_TEMP/sea-camera-and-target-v39.patch"
+          git apply "$RUNNER_TEMP/sea-camera-and-target-v39.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -6426,6 +7168,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v36-Windows-x64
+          name: BNH-Schusssektoren-v39-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

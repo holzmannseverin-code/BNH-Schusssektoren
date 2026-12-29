@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V39 - Seezoom und Zielpfeil
+name: BNH Schusssektoren V39.1 - Seezoom und Zielpfeil Buildfix
 
 on:
   workflow_dispatch:
@@ -6801,7 +6801,7 @@ jobs:
           git apply --check "$RUNNER_TEMP/ship-class-badges-v38.patch"
           git apply "$RUNNER_TEMP/ship-class-badges-v38.patch"
 
-      - name: Erweiterter Seezoom und mastnaher Zielpfeil V39
+      - name: Erweiterter Seezoom und mastnaher Zielpfeil V39.1
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/sea-camera-and-target-v39.patch" <<'STORM_SEA_CAMERA_TARGET_V39_PATCH'
@@ -6955,7 +6955,7 @@ jobs:
           +        if (FinitePoint(center) && FinitePoint(half) &&
           +            half.x >= 0.f && half.y >= 0.f && half.z >= 0.f)
           +        {
-          +            const CMatrix &matrix = node->glob_mtx;
+          +            CMatrix matrix(node->glob_mtx); // legacy CMatrix vector operator is non-const
           +            const CVECTOR worldCenter = matrix * center;
           +            // The transformed half extents give the actual upper bound even
           +            // while the ship rolls. Center the arrow above that model part.
@@ -7168,6 +7168,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v39-Windows-x64
+          name: BNH-Schusssektoren-v39.1-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

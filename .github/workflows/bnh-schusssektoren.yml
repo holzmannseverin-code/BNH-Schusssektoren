@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V40 - Seewechsel und animierte Flaggen
+name: BNH Schusssektoren V41.1 - Treibgut Kompass und Munition
 
 on:
   workflow_dispatch:
@@ -7407,6 +7407,452 @@ jobs:
           git apply --check "$RUNNER_TEMP/map-exit-flags-v40.patch"
           git apply "$RUNNER_TEMP/map-exit-flags-v40.patch"
 
+      - name: Treibgut Kompass und Munitionsbalance V41.1
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/sea-loot-compass-ammo-v41.patch" <<'STORM_SEA_LOOT_COMPASS_AMMO_V41_PATCH'
+          --- a/src/libs/sea_ai/src/ai_sea_goods.cpp
+          +++ b/src/libs/sea_ai/src/ai_sea_goods.cpp
+          @@ -1,4 +1,7 @@
+           #include "ai_sea_goods.h"
+          +#include <algorithm>
+          +#include <cmath>
+          +#include "string_compare.hpp"
+           #include "shared/sea_ai/script_defines.h"
+           
+           CREATE_CLASS(AISeaGoods)
+          @@ -11,7 +14,7 @@
+           
+               bDeleteGoodAnyway = false;
+           
+          -    dtCheckShips.Setup(FRAND(1.0f), 1.0f);
+          +    dtCheckShips.Setup(FRAND(0.25f), 0.25f);
+           }
+           
+           AISeaGoods::~AISeaGoods()
+          @@ -48,6 +51,20 @@
+           
+               if (!pSea)
+                   return;
+          +
+          +    // Advance the timer ONCE per frame, not once per floating item.
+          +    // Every item gets the same chance to be collected on this tick.
+          +    const bool checkShips = dtCheckShips.Update(dwDeltaTime);
+          +    if (checkShips)
+          +    {
+          +        aShips.clear();
+          +        for (auto ent : core.GetEntityIds("ship"))
+          +        {
+          +            auto *ship = static_cast<SHIP_BASE *>(core.GetEntityPointer(ent));
+          +            if (ship && !ship->isDead() && ship->GetACharacter())
+          +                aShips.push_back(ship);
+          +        }
+          +    }
+           
+               for (size_t i = 0; i < aGoods.size(); i++)
+               {
+          @@ -70,28 +87,29 @@
+                           }
+                       }
+           
+          -            if (dtCheckShips.Update(dwDeltaTime))
+          -            {
+          -                aShips.clear();
+          -
+          -                // enumerate ships
+          -                auto &&entities = core.GetEntityIds("ship");
+          -                for (auto ent : entities)
+          -                {
+          -                    aShips.push_back(static_cast<SHIP_BASE *>(core.GetEntityPointer(ent)));
+          -                }
+          -
+          -                // check ships
+          +            if (checkShips)
+          +            {
+                           for (auto pS : aShips)
+                           {
+                               auto *pACharacter = pS->GetACharacter();
+          -                    const int iCharacterIndex = GetIndex(pS->GetACharacter());
+          -                    const auto fDistance = sqrtf(~(pS->State.vPos - pI->vPos));
+          -                    if (fDistance <= pS->State.vBoxSize.z * fDistanceMultiply)
+          +                    if (!pACharacter || pS->isDead())
+          +                        continue;
+          +                    const int iCharacterIndex = GetIndex(pACharacter);
+          +                    if (iCharacterIndex == pI->iCharIndex)
+          +                        continue;
+          +                    const float normalRadius = pS->State.vBoxSize.z * fDistanceMultiply;
+          +                    // Oil is the script's special swimmer/event marker, not cargo.
+          +                    const bool playerCargo = pACharacter->GetAttributeAsDword("MainCharacter") != 0 &&
+          +                                             !storm::iEquals(pI->sGoodName, "Oil");
+          +                    const float radius = playerCargo ? std::max(35.f, normalRadius * 2.5f) : normalRadius;
+          +                    const auto fDistance = playerCargo
+          +                        ? std::hypot(pS->State.vPos.x - pI->vPos.x, pS->State.vPos.z - pI->vPos.z)
+          +                        : sqrtf(~(pS->State.vPos - pI->vPos));
+          +                    if (fDistance <= radius)
+                               {
+                                   auto *pVData = core.Event(SHIP_EAT_SWIM_GOOD, "llsl", iCharacterIndex, pI->iCharIndex,
+                                                             pI->sGoodName, pI->iQuantity);
+          -                        if (pVData->GetInt() || bDeleteGoodAnyway)
+          +                        if (pVData && (pVData->GetInt() || bDeleteGoodAnyway))
+                                   {
+                                       aGoods[i]->aItems[j] = aGoods[i]->aItems.back();
+                                       aGoods[i]->aItems.pop_back();
+          --- a/src/libs/sea_ai/src/ai_balls.cpp
+          +++ b/src/libs/sea_ai/src/ai_balls.cpp
+          @@ -1,4 +1,7 @@
+           #include "ai_balls.h"
+          +#include <algorithm>
+          +#include <cmath>
+          +#include "string_compare.hpp"
+           #include "ai_fort.h"
+           #include "math_inlines.h"
+           #include "shared/messages.h"
+          @@ -39,8 +42,64 @@
+               aBallTypes.clear();
+           }
+           
+          +namespace
+          +{
+          +void BnhBalanceChainShot()
+          +{
+          +    auto *goods = static_cast<VDATA *>(core.GetScriptVariable("Goods"));
+          +    // BNH goods.h: BALLS=2, GRAPES=3, KNIPPELS=4, BOMBS=5.
+          +    // Validate the names too, so no unrelated modded inventory item changes.
+          +    if (!goods || goods->GetElementsNum() <= 5)
+          +        return;
+          +    auto *balls = goods->GetAClass(2);
+          +    auto *chain = goods->GetAClass(4);
+          +    auto *bombs = goods->GetAClass(5);
+          +    const auto isNamed = [](ATTRIBUTES *item, const char *name) {
+          +        const auto *actual = item ? item->GetAttribute("Name") : nullptr;
+          +        return actual && storm::iEquals(actual, name);
+          +    };
+          +    if (!isNamed(balls, "Balls") || !isNamed(chain, "Knippels") || !isNamed(bombs, "Bombs"))
+          +        return;
+          +
+          +    const float normal = balls->GetAttributeAsFloat("SpeedV0", 0.f);
+          +    const float oldChain = chain->GetAttributeAsFloat("SpeedV0", 0.f);
+          +    const float bomb = bombs->GetAttributeAsFloat("SpeedV0", 0.f);
+          +    if (!std::isfinite(normal) || !std::isfinite(oldChain) || !std::isfinite(bomb) ||
+          +        normal <= 0.f || oldChain <= 0.f || bomb <= 0.f)
+          +        return;
+          +
+          +    // User-selected chain-shot factor; retain ammo damage, dispersion, cost
+          +    // and reload characteristics. Standard BNH: .85 -> 1.15.
+          +    const float speed = 1.15f;
+          +    chain->SetAttributeUseFloat("SpeedV0", speed);
+          +
+          +    // Keep SortAmmo's cached AI selection factors in sync for existing
+          +    // saves. The ordinary cannonball remains the default on a range tie.
+          +    auto *lookup = static_cast<VDATA *>(core.GetScriptVariable("ShipLookupTable"));
+          +    auto *table = lookup ? lookup->GetAClass() : nullptr;
+          +    auto *ship = table ? table->FindAClass(table, "ammo.ship") : nullptr;
+          +    if (!ship)
+          +        return;
+          +    for (const char *name : {"Hull", "Rig", "Crew", "All"})
+          +    {
+          +        auto *entry = ship->GetAttributeClass(name);
+          +        if (entry && entry->GetAttributeAsDword("idx", UINT32_MAX) == 4u)
+          +            entry->SetAttributeUseFloat("range", speed);
+          +    }
+          +    auto *range = ship->GetAttributeClass("Range");
+          +    if (range)
+          +    {
+          +        const auto index = range->GetAttributeAsDword("idx", UINT32_MAX);
+          +        auto *previous = index < goods->GetElementsNum() ? goods->GetAClass(index) : nullptr;
+          +        if (previous && speed > previous->GetAttributeAsFloat("SpeedV0", speed))
+          +            range->SetAttributeUseDword("idx", 4u);
+          +    }
+          +}
+          +}
+          +
+           bool AIBalls::Init()
+           {
+          +    BnhBalanceChainShot();
+               rs = static_cast<VDX9RENDER *>(core.GetService("dx9render"));
+               SetDevice();
+               return true;
+          --- a/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          @@ -1,5 +1,7 @@
+           #include "battle_navigator.h"
+           #include "compass_hud_icons.h"
+          +#include "navigator_layout.h"
+          +#include "string_compare.hpp"
+           #include <stdio.h>
+           
+           #include "core.h"
+          @@ -80,17 +82,15 @@
+               rs->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+               rs->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+           
+          -    // ships
+          -    if (m_nvShips > 0)
+          -        rs->DrawPrimitive(D3DPT_TRIANGLELIST, m_idShipsVBuf, sizeof(BI_COLORONLY_VERTEX), 0, m_nvShips / 3,
+          -                          "battle_only_color");
+          -
+               // cannons fire range
+               if (m_idFireZoneVBuf != -1L)
+               {
+                   rs->SetRenderState(D3DRS_TEXTUREFACTOR, m_dwFireZoneColor);
+          -        rs->DrawPrimitive(D3DPT_TRIANGLEFAN, m_idFireZoneVBuf, sizeof(BI_NOTEXTURE_VERTEX), 0, FIRERANGE_QUANTITY - 2,
+          -                          "battle_only_tfactor");
+          +        // Each battery has its own centre and arc. One large fan connected
+          +        // unrelated batteries and overpainted the radar unnecessarily.
+          +        for (int side = 0; side < BI_SIDE_QUANTITY; ++side)
+          +            rs->DrawPrimitive(D3DPT_TRIANGLEFAN, m_idFireZoneVBuf, sizeof(BI_NOTEXTURE_VERTEX),
+          +                              side * (BI_ONESIDE_SIZE + 1), BI_ONESIDE_SIZE - 1, "battle_only_tfactor");
+               }
+           
+               // compass and the background
+          @@ -98,7 +98,11 @@
+               {
+                   // background of the minimap
+                   rs->TextureSet(0, m_idEmptyTex);
+          -        rs->DrawPrimitive(D3DPT_TRIANGLESTRIP, m_idEmptyVBuf, sizeof(BI_ONETEXTURE_VERTEX), 0, 2, "battle_rectangle");
+          +        if (m_bShrinkCenterShip && m_idEmptyTex >= 0)
+          +            navigator_v41::DrawCompactCenter(rs, static_cast<float>(m_XNavigator), static_cast<float>(m_YNavigator),
+          +                                            static_cast<float>(m_NavigationWidth), m_NavigationWidth * m_fAspectRatio);
+          +        else
+          +            rs->DrawPrimitive(D3DPT_TRIANGLESTRIP, m_idEmptyVBuf, sizeof(BI_ONETEXTURE_VERTEX), 0, 2, "battle_rectangle");
+                   // compass
+                   rs->TextureSet(0, m_idCompasTex);
+                   rs->DrawPrimitive(D3DPT_TRIANGLESTRIP, m_idEmptyVBuf, sizeof(BI_ONETEXTURE_VERTEX), 4, 2, "battle_rectangle");
+          @@ -134,7 +138,13 @@
+                 rs->DrawPrimitive(D3DPT_TRIANGLEFAN,m_idSpeedVBuf,sizeof(BI_ONETEXTURE_VERTEX),0,m_nvSpeed,"battle_rectangle");*/
+           
+               // show wind direction arrow
+          -    if (m_idEmptyVBuf != -1L)
+          +    if (m_bEdgeWind)
+          +    {
+          +        const float radius = m_fMapRadius > 0.f ? m_fMapRadius : m_NavigationWidth * .28f;
+          +        navigator_v41::DrawWind(rs, static_cast<float>(m_XNavigator), static_cast<float>(m_YNavigator),
+          +                                radius, m_fAspectRatio, m_fWindAngle - m_fAngle);
+          +    }
+          +    else if (m_idEmptyVBuf != -1L)
+               {
+                   rs->TextureSet(0, m_idWindTex);
+                   rs->DrawPrimitive(D3DPT_TRIANGLESTRIP, m_idEmptyVBuf, sizeof(BI_ONETEXTURE_VERTEX), 8, 2, "battle_rectangle");
+          @@ -147,6 +157,12 @@
+                   rs->DrawPrimitive(D3DPT_TRIANGLESTRIP, m_idCourseVBuf, sizeof(BI_ONETEXTURE_VERTEX), 0, 2, "battle_rectangle");
+                   rs->DrawPrimitive(D3DPT_TRIANGLESTRIP, m_idCourseVBuf, sizeof(BI_ONETEXTURE_VERTEX), 4, 2, "battle_rectangle");
+               }
+          +
+          +    // Radar contacts are drawn above the sectors, compass overlay and wind
+          +    // indicator, rather than being dimmed by semi-transparent fire zones.
+          +    if (m_nvShips > 0)
+          +        rs->DrawPrimitive(D3DPT_TRIANGLELIST, m_idShipsVBuf, sizeof(BI_COLORONLY_VERTEX), 0, m_nvShips / 3,
+          +                          "battle_only_color");
+           
+               // Keep the original value positions; put a pictogram immediately
+               // before each measured string, rather than estimating its width.
+          @@ -447,6 +463,8 @@
+               m_XNavigator = BIUtils::GetIntFromAttr(pARoot, "rightPos", 640) - m_NavigationWidth / 2;
+               m_YNavigator = BIUtils::GetIntFromAttr(pARoot, "topPos", 0) + m_NavigationHeight / 2;
+           
+          +    const auto layout = navigator_v41::GetLayout(rs, pARoot);
+          +
+               // visibility radius on the minimap
+               m_fWorldRad = BIUtils::GetFloatFromAttr(pARoot, "horizontRadius", 400.f);
+               m_fMinScale = BIUtils::GetFloatFromAttr(pARoot, "minScale", .01f);
+          @@ -468,6 +486,9 @@
+               m_dwSeaColor = BIUtils::GetIntFromAttr(pARoot, "argbSeaColor", ARGB(255, 255, 255, 255));
+               // color of the cannon fire zone
+               m_dwFireZoneColor = BIUtils::GetIntFromAttr(pARoot, "argbFireZoneColor", ARGB(255, 255, 255, 255));
+          +    // Custom BNH scripts can set alpha as high as 190. Cap it at 65.
+          +    m_dwFireZoneColor = (m_dwFireZoneColor & 0x00FFFFFFu) |
+          +                        (std::min<uint32_t>(m_dwFireZoneColor >> 24, 65u) << 24);
+               // enemy ship color
+               m_dwEnemyShipColor = BIUtils::GetIntFromAttr(pARoot, "argbEnemyShipColor", ARGB(255, 255, 255, 255));
+               // color of your ship
+          @@ -513,12 +534,17 @@
+                   m_idCannonTex = rs->TextureCreate(tmpstr);
+           
+               tmpstr = BIUtils::GetStringFromAttr(pARoot, "emptyTexture", nullptr);
+          +    m_bShrinkCenterShip = layout.scale > 1.f && tmpstr &&
+          +        (storm::iEquals(tmpstr, "battle_interface\\indicators_dark_and_center_ship.tga") ||
+          +         storm::iEquals(tmpstr, "battle_interface\\indicators_dark_and_center_ship_nowind.tga"));
+               if (tmpstr == nullptr)
+                   m_idEmptyTex = -1;
+               else
+                   m_idEmptyTex = rs->TextureCreate(tmpstr);
+           
+               tmpstr = BIUtils::GetStringFromAttr(pARoot, "windTexture", nullptr);
+          +    m_bEdgeWind = layout.scale > 1.f && tmpstr &&
+          +        storm::iEquals(tmpstr, "battle_interface\\wind_pointer.tga");
+               if (tmpstr == nullptr)
+                   m_idWindTex = -1;
+               else
+          @@ -660,6 +686,24 @@
+               m_SailSize.y = 32;
+               if ((tmpstr = BIUtils::GetStringFromAttr(pARoot, "sailstatePictureSize", nullptr)) != nullptr)
+                   sscanf(tmpstr, "%d,%d", &m_SailSize.x, &m_SailSize.y);
+          +
+          +    // Resize relative to the original script anchor, including the
+          +    // speed labels and the ammunition/powder icons. The mirrored cannon
+          +    // counters use the identical layout transform in ILogAndActions.
+          +    m_XNavigator = layout.X(m_XNavigator);
+          +    m_YNavigator = layout.Y(m_YNavigator);
+          +    m_NavigationWidth = layout.Size(m_NavigationWidth);
+          +    m_NavigationHeight = layout.Size(m_NavigationHeight);
+          +    m_windWidth = layout.Size(m_windWidth);
+          +    m_windHeight = layout.Size(m_windHeight);
+          +    m_ySpeedShow = layout.Y(m_ySpeedShow);
+          +    m_xShipSpeed = layout.X(m_xShipSpeed);
+          +    m_xWindSpeed = layout.X(m_xWindSpeed);
+          +    for (auto *pos : {&m_ChargePos, &m_PowderPos, &m_WindPos, &m_SailPos})
+          +    {
+          +        pos->x = layout.X(pos->x);
+          +        pos->y = layout.Y(pos->y);
+          +    }
+           
+               // create buffers
+               m_idEmptyVBuf =
+          @@ -742,7 +786,7 @@
+                   rs->UnLockVertexBuffer(m_idSpeedVBuf);
+               }
+               // map vertexes
+          -    m_fMapRadius = BIUtils::GetFloatFromAttr(pARoot, "mapRadius", 100.f);
+          +    m_fMapRadius = BIUtils::GetFloatFromAttr(pARoot, "mapRadius", 100.f) * layout.scale;
+               pV = static_cast<BI_ONETEXTURE_VERTEX *>(rs->LockVertexBuffer(m_idMapVBuf));
+               if (pV != nullptr)
+               {
+          @@ -1033,6 +1077,9 @@
+               // Fill ships buffer
+               for (auto *psd = g_ShipList.GetShipRoot(); psd != nullptr; psd = psd->next)
+               {
+          +        // Never overrun the fixed contact buffer in large battles.
+          +        if (m_nvShips >= MAX_ENEMY_SHIP_QUANTITY * 3)
+          +            break;
+                   // do not draw the main character's ship
+                   if (psd == pMainCharacter)
+                       continue;
+          --- a/src/libs/battle_interface/src/sea/battle_navigator.h
+          +++ b/src/libs/battle_interface/src/sea/battle_navigator.h
+          @@ -230,4 +230,6 @@
+               bool m_bNotEnoughBallFlag = false;
+           
+               float m_fAspectRatio{};
+          +    bool m_bShrinkCenterShip = false;
+          +    bool m_bEdgeWind = false;
+           };
+          --- a/src/libs/battle_interface/src/log_and_action.cpp
+          +++ b/src/libs/battle_interface/src/log_and_action.cpp
+          @@ -1,5 +1,6 @@
+           #include "log_and_action.h"
+           #include "compass_hud_icons.h"
+          +#include "navigator_layout.h"
+           #include "controls.h"
+           #include "core.h"
+           #include "message.h"
+          @@ -355,6 +356,16 @@
+                   m_nWindowLeft = pA->GetAttributeAsDword("left", -1);
+                   m_nWindowRight = pA->GetAttributeAsDword("right", -1);
+                   m_nWindowUp = pA->GetAttributeAsDword("up", 0);
+          +        if (m_bCannonCounter)
+          +        {
+          +            const auto layout = navigator_v41::GetLayout(rs,
+          +                core.Entity_GetAttributeClass(BIUtils::idBattleInterface, "navigation"));
+          +            if (m_nWindowLeft >= 0)
+          +                m_nWindowLeft = layout.X(m_nWindowLeft);
+          +            if (m_nWindowRight >= 0)
+          +                m_nWindowRight = layout.X(m_nWindowRight);
+          +            m_nWindowUp = std::max(0, layout.Y(m_nWindowUp));
+          +        }
+                   m_fontID = rs->LoadFont(to_string(pA->GetAttribute("font")));
+                   m_fFontScale = pA->GetAttributeAsFloat("fontscale", 1.f);
+                   m_dwColor = pA->GetAttributeAsDword("color", 0x00FFFFFF);
+          --- /dev/null
+          +++ b/src/libs/battle_interface/include/navigator_layout.h
+          @@ -0,0 +1,84 @@
+          +#pragma once
+          +
+          +#include <algorithm>
+          +#include <cmath>
+          +
+          +#include "bi_utils.h"
+          +
+          +// Scale the top-right HUD as one unit. Keep its original top/right anchor
+          +// so the ammunition and cannon counters don't move off the screen.
+          +namespace navigator_v41
+          +{
+          +struct Layout
+          +{
+          +    int32_t right, top;
+          +    float scale;
+          +    int32_t X(int32_t x) const { return right + static_cast<int32_t>(std::lround((x - right) * scale)); }
+          +    int32_t Y(int32_t y) const { return top + static_cast<int32_t>(std::lround((y - top) * scale)); }
+          +    int32_t Size(int32_t size) const { return static_cast<int32_t>(std::lround(size * scale)); }
+          +};
+          +
+          +inline Layout GetLayout(VDX9RENDER *rs, ATTRIBUTES *navigation)
+          +{
+          +    const auto screen = rs->GetScreenSize();
+          +    const auto right = BIUtils::GetIntFromAttr(navigation, "rightPos", 640);
+          +    const auto top = BIUtils::GetIntFromAttr(navigation, "topPos", 0);
+          +    // Do not resize the alternative lower-left realistic battle interface.
+          +    const bool topRight = navigation && right > screen.x / 2 && top < screen.y / 2;
+          +    return {right, top, topRight ? 1.15f : 1.f};
+          +}
+          +
+          +// Existing texture's centre contains the player ship, not the radar
+          +// contacts. Draw the four untouched surrounding strips and shrink only
+          +// the central sub-rectangle. No new or edited game texture is required.
+          +inline void DrawCompactCenter(VDX9RENDER *rs, float cx, float cy, float width, float height)
+          +{
+          +    const auto rect = [&](float u0, float v0, float u1, float v1, float scale) {
+          +        const auto x = [&](float u) { return cx + (u - .5f) * width * scale; };
+          +        const auto y = [&](float v) { return cy + (v - .5f) * height * scale; };
+          +        const BI_ONETEXTURE_VERTEX v[4] = {
+          +            {CVECTOR(x(u0), y(v0), 1.f), .5f, u0, v0},
+          +            {CVECTOR(x(u0), y(v1), 1.f), .5f, u0, v1},
+          +            {CVECTOR(x(u1), y(v0), 1.f), .5f, u1, v0},
+          +            {CVECTOR(x(u1), y(v1), 1.f), .5f, u1, v1}
+          +        };
+          +        rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, BI_ONETEX_VERTEX_FORMAT, 2, v,
+          +                             sizeof(BI_ONETEXTURE_VERTEX), "battle_rectangle");
+          +    };
+          +    constexpr float u0 = .40f, u1 = .60f, v0 = .36f, v1 = .64f;
+          +    rect(0.f, 0.f, 1.f, v0, 1.f);
+          +    rect(0.f, v1, 1.f, 1.f, 1.f);
+          +    rect(0.f, v0, u0, v1, 1.f);
+          +    rect(u1, v0, 1.f, v1, 1.f);
+          +    rect(u0, v0, u1, v1, .56f);
+          +}
+          +
+          +// Weather.Angle is the direction in which wind displaces rain/particles.
+          +// Draw a small cyan arrow on the upwind edge pointing along that vector.
+          +// Its geometry never crosses the central radar area.
+          +inline void DrawWind(VDX9RENDER *rs, float cx, float cy, float radius, float aspect, float angle)
+          +{
+          +    if (!std::isfinite(angle) || radius <= 0.f || aspect <= 0.f)
+          +        return;
+          +    const float dx = std::sin(angle), dy = -std::cos(angle);
+          +    const float nx = -dy, ny = dx;
+          +    // The local u-axis follows the wind, v is perpendicular to it.
+          +    const auto point = [&](float u, float v, uint32_t color) {
+          +        return BI_COLORONLY_VERTEX{CVECTOR(cx + radius * (u * dx + v * nx),
+          +                                            cy + radius * (u * dy + v * ny) * aspect, 1.f),
+          +                                    .5f, color};
+          +    };
+          +    const auto layer = [&](float tail, float tip, float stem, float head, uint32_t color) {
+          +        const float neck = tip - .12f;
+          +        const BI_COLORONLY_VERTEX verts[] = {
+          +            point(tail, -stem, color), point(neck, -stem, color), point(neck, stem, color),
+          +            point(tail, -stem, color), point(neck, stem, color), point(tail, stem, color),
+          +            point(neck, -head, color), point(tip, 0.f, color), point(neck, head, color)
+          +        };
+          +        rs->DrawPrimitiveUP(D3DPT_TRIANGLELIST, BI_COLORONLY_VERTEX_FORMAT, 3,
+          +                             verts, sizeof(BI_COLORONLY_VERTEX), "battle_only_color");
+          +    };
+          +    layer(-.95f, -.62f, .039f, .100f, 0xF5102332u);
+          +    layer(-.93f, -.65f, .023f, .075f, 0xFFE0F8FFu);
+          +}
+          +}
+          STORM_SEA_LOOT_COMPASS_AMMO_V41_PATCH
+          git apply --check "$RUNNER_TEMP/sea-loot-compass-ammo-v41.patch"
+          git apply "$RUNNER_TEMP/sea-loot-compass-ammo-v41.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -7439,6 +7885,6 @@ jobs:
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v40-Windows-x64
+          name: BNH-Schusssektoren-v41.1-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

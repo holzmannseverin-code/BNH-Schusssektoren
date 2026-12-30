@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V41.1 - Treibgut Kompass und Munition
+name: BNH Schusssektoren V44 - Besatzung und leere Schiffe
 
 on:
   workflow_dispatch:
@@ -7853,6 +7853,733 @@ jobs:
           git apply --check "$RUNNER_TEMP/sea-loot-compass-ammo-v41.patch"
           git apply "$RUNNER_TEMP/sea-loot-compass-ammo-v41.patch"
 
+      - name: Kampf Munitionsbalance und Segelschaden V42
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/combat-v42.patch" <<'STORM_COMBAT_V42_PATCH'
+          --- a/src/libs/sea_ai/src/ai_balls.cpp
+          +++ b/src/libs/sea_ai/src/ai_balls.cpp
+          @@ -44,7 +44,7 @@
+           
+           namespace
+           {
+          -void BnhBalanceChainShot()
+          +void BnhBalanceCombatV42()
+           {
+               auto *goods = static_cast<VDATA *>(core.GetScriptVariable("Goods"));
+               // BNH goods.h: BALLS=2, GRAPES=3, KNIPPELS=4, BOMBS=5.
+          @@ -52,13 +52,15 @@
+               if (!goods || goods->GetElementsNum() <= 5)
+                   return;
+               auto *balls = goods->GetAClass(2);
+          +    auto *grapes = goods->GetAClass(3);
+               auto *chain = goods->GetAClass(4);
+               auto *bombs = goods->GetAClass(5);
+               const auto isNamed = [](ATTRIBUTES *item, const char *name) {
+                   const auto *actual = item ? item->GetAttribute("Name") : nullptr;
+                   return actual && storm::iEquals(actual, name);
+               };
+          -    if (!isNamed(balls, "Balls") || !isNamed(chain, "Knippels") || !isNamed(bombs, "Bombs"))
+          +    if (!isNamed(balls, "Balls") || !isNamed(grapes, "Grapes") ||
+          +        !isNamed(chain, "Knippels") || !isNamed(bombs, "Bombs"))
+                   return;
+           
+               const float normal = balls->GetAttributeAsFloat("SpeedV0", 0.f);
+          @@ -68,8 +70,16 @@
+                   normal <= 0.f || oldChain <= 0.f || bomb <= 0.f)
+                   return;
+           
+          -    // User-selected chain-shot factor; retain ammo damage, dispersion, cost
+          -    // and reload characteristics. Standard BNH: .85 -> 1.15.
+          +    // V42 combat balance on existing saves as well as new games.
+          +    const auto setDamage = [](ATTRIBUTES *ammo, float hull, float rig, float crew) {
+          +        ammo->SetAttributeUseFloat("DamageHull", hull);
+          +        ammo->SetAttributeUseFloat("DamageRig", rig);
+          +        ammo->SetAttributeUseFloat("DamageCrew", crew);
+          +    };
+          +    setDamage(balls, 10.f, 4.f, .8f);
+          +    setDamage(grapes, 2.f, 5.f, 3.f);
+          +    setDamage(chain, 2.f, 12.f, 1.f);
+          +    setDamage(bombs, 16.f, 6.f, 1.5f);
+               const float speed = 1.15f;
+               chain->SetAttributeUseFloat("SpeedV0", speed);
+           
+          @@ -80,26 +90,24 @@
+               auto *ship = table ? table->FindAClass(table, "ammo.ship") : nullptr;
+               if (!ship)
+                   return;
+          -    for (const char *name : {"Hull", "Rig", "Crew", "All"})
+          -    {
+          -        auto *entry = ship->GetAttributeClass(name);
+          -        if (entry && entry->GetAttributeAsDword("idx", UINT32_MAX) == 4u)
+          -            entry->SetAttributeUseFloat("range", speed);
+          -    }
+          -    auto *range = ship->GetAttributeClass("Range");
+          -    if (range)
+          -    {
+          -        const auto index = range->GetAttributeAsDword("idx", UINT32_MAX);
+          -        auto *previous = index < goods->GetElementsNum() ? goods->GetAClass(index) : nullptr;
+          -        if (previous && speed > previous->GetAttributeAsFloat("SpeedV0", speed))
+          -            range->SetAttributeUseDword("idx", 4u);
+          -    }
+          +    const auto update = [&](const char *name, uint32_t idx) {
+          +        if (auto *entry = ship->GetAttributeClass(name))
+          +        {
+          +            entry->SetAttributeUseDword("idx", idx);
+          +            entry->SetAttributeUseFloat("range", goods->GetAClass(idx)->GetAttributeAsFloat("SpeedV0"));
+          +        }
+          +    };
+          +    update("Hull", 5u);
+          +    update("Rig", 4u);
+          +    update("Crew", 3u);
+          +    update("All", 5u);
+          +    update("Range", 4u);
+           }
+           }
+           
+           bool AIBalls::Init()
+           {
+          -    BnhBalanceChainShot();
+          +    BnhBalanceCombatV42();
+               rs = static_cast<VDX9RENDER *>(core.GetService("dx9render"));
+               SetDevice();
+               return true;
+          --- a/src/libs/rigging/src/script_func.cpp
+          +++ b/src/libs/rigging/src/script_func.cpp
+          @@ -180,7 +180,9 @@
+               int holeArraySize = 0;
+               int holeIdx[20];
+               uint32_t holeMask = _holeData;
+          -    for (int i = 0; holeMask > 0; i++, holeMask >>= 1)
+          +    // An undamaged sail has a zero mask. Enumerate ALL available slots,
+          +    // including the trailing zero bits, rather than only existing holes.
+          +    for (int i = 0; i < _maxHole && i < 20; i++, holeMask >>= 1)
+                   if (!(holeMask & 1))
+                       holeIdx[holeArraySize++] = i;
+           
+          --- a/src/libs/rigging/src/sailone.cpp
+          +++ b/src/libs/rigging/src/sailone.cpp
+          @@ -1979,6 +1979,7 @@
+                       ss.holeCount++;
+               }
+               SetGeometry();
+          +    CalculateMirrorSailIndex();
+           }
+           
+           void SAILONE::SetTurnLimits()
+          --- a/src/libs/rigging/src/sail.cpp
+          +++ b/src/libs/rigging/src/sail.cpp
+          @@ -13,6 +13,8 @@
+           #include "ship_base.h"
+           #include "string_compare.hpp"
+           #include "file_service.h"
+          +#include <algorithm>
+          +#include <vector>
+           
+           namespace {
+           
+          @@ -422,7 +424,38 @@
+                           {
+                               ATTRIBUTES *pA = pVai->GetACharacter()->GetAttributeClass("Ship");
+                               if (pA != nullptr)
+          +                    {
+          +                        // The script records fractional sail HP damage and fallen masts,
+          +                        // even between visual hole thresholds. Cap physical propulsion
+          +                        // with that saved damage, not just the visible hole count.
+          +                        const float maxSP = static_cast<float>(gdata[i].maxSP);
+          +                        if (maxSP > 0.f)
+          +                        {
+          +                            float damage = 0.f;
+          +                            if (auto *sails = pA->GetAttributeClass("sails"))
+          +                            {
+          +                                for (int g = 0; g < static_cast<int>(sails->GetAttributesNum()); ++g)
+          +                                {
+          +                                    auto *group = sails->GetAttributeClass(g);
+          +                                    if (!group)
+          +                                        continue;
+          +                                    for (int s = 0; s < static_cast<int>(group->GetAttributesNum()); ++s)
+          +                                    {
+          +                                        auto *sail = group->GetAttributeClass(s);
+          +                                        if (sail)
+          +                                            damage += std::max(0.f, sail->GetAttributeAsFloat("dmg", 0.f));
+          +                                    }
+          +                                }
+          +                            }
+          +                            if (gdata[i].speed_m < .001f)
+          +                                curSP = 0.f;
+          +                            curSP = std::clamp(std::min(curSP, maxSP - damage), 0.f, maxSP);
+          +                            const float condition = curSP / maxSP;
+          +                            gdata[i].shipSpeed = std::min(gdata[i].shipSpeed, condition);
+          +                            gdata[i].maxSpeed = std::min(gdata[i].maxSpeed, condition);
+          +                        }
+                                   pA->SetAttributeUseDword("SP", fftoi(curSP));
+          +                    }
+                               // pA->SetAttributeUseDword("SP", (int32_t)fSP);
+                           }
+                       }
+          @@ -2149,7 +2182,7 @@
+                   return;
+           
+               int i;
+          -    int _sailsIdx[256];
+          +    std::vector<int> _sailsIdx(gdata[gn].sailQuantity);
+               for (i = 0; i < gdata[gn].sailQuantity; i++)
+                   _sailsIdx[i] = gdata[gn].sailIdx[i];
+           
+          @@ -2192,7 +2225,7 @@
+                   if (fDoDmg == 0.f)
+                   {
+                       _sailsQnt--;
+          -            _sailsIdx[sn] = _sailsIdx[_sailsQnt];
+          +            _sailsIdx[tmp] = _sailsIdx[_sailsQnt];
+                   }
+                   else
+                   {
+          STORM_COMBAT_V42_PATCH
+          git apply --check "$RUNNER_TEMP/combat-v42.patch"
+          git apply "$RUNNER_TEMP/combat-v42.patch"
+
+      - name: Waffen Schiffsschaden und Geschwindigkeit V43
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/fixes-v43.patch" <<'STORM_FIXES_V43_PATCH'
+          --- a/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          @@ -171,7 +171,7 @@
+                   const float fontHeight = static_cast<float>(rs->CharHeight(m_speedFont)) * m_fFontScale;
+                   const auto speed = [&](int32_t x, float value, compass_hud_icons::Icon icon) {
+                       char text[48]{};
+          -            snprintf(text, sizeof(text), "%.1f", value);
+          +            snprintf(text, sizeof(text), icon == compass_hud_icons::Icon::Ship ? "%.1f kn" : "%.1f", value);
+                       const float halfWidth = static_cast<float>(rs->StringWidth(text, m_speedFont, m_fFontScale)) * 0.5f;
+                       // Match the exact sail pictogram already used by the spyglass.
+                       if (icon != compass_hud_icons::Icon::Ship ||
+          @@ -1004,7 +1004,7 @@
+               const auto cAng = psd->pShip->GetAng();
+               m_fAngle = cAng.y;
+               m_fShipSpeed = static_cast<SHIP_BASE *>(psd->pShip)->State.vSpeed.z;
+          -    m_fShipSpeed *= m_fShipSpeedScale; // speed reduction is more necessary here
+          +    // State.vSpeed.z is already in knots; do not divide the actual speed by the arcade factor.
+               if (m_fShipSpeed > m_fMaxShipSpeed)
+                   m_fCurAnglShipSpeed = m_fEndAnglShipSpeed;
+               else
+          --- a/src/libs/rigging/src/sail.cpp
+          +++ b/src/libs/rigging/src/sail.cpp
+          @@ -449,10 +449,13 @@
+                                       }
+                                       if (gdata[i].speed_m < .001f)
+                                           curSP = 0.f;
+          -                            curSP = std::clamp(std::min(curSP, maxSP - damage), 0.f, maxSP);
+          -                            const float condition = curSP / maxSP;
+          -                            gdata[i].shipSpeed = std::min(gdata[i].shipSpeed, condition);
+          -                            gdata[i].maxSpeed = std::min(gdata[i].maxSpeed, condition);
+          +                            const float physicalSP = std::clamp(curSP, 0.f, maxSP);
+          +                            curSP = std::clamp(std::min(physicalSP, maxSP - damage), 0.f, maxSP);
+          +                            // Scale only additional recorded damage not represented by the physical sails.
+          +                            // Undamaged rig keeps its original wind-dependent propulsion.
+          +                            const float correction = physicalSP > .001f ? curSP / physicalSP : 0.f;
+          +                            gdata[i].shipSpeed *= correction;
+          +                            gdata[i].maxSpeed *= correction;
+                                   }
+                                   pA->SetAttributeUseDword("SP", fftoi(curSP));
+                               }
+          @@ -1155,6 +1158,13 @@
+                       }
+                       if (pA != nullptr)
+                       {
+          +                // Store whole-rig sail area outside the per-sail damage entries.
+          +                // Keep the original denominator when a damaged mast is absent on reload.
+          +                const float originalArea = pA->GetAttributeAsFloat("bnhOriginalArea", 0.f);
+          +                if (originalArea > gdata[groupNum].speed_m)
+          +                    gdata[groupNum].speed_m = originalArea;
+          +                else
+          +                    pA->SetAttributeUseFloat("bnhOriginalArea", gdata[groupNum].speed_m);
+                           char param[256];
+                           sprintf_s(param, "%d", gdata[groupNum].maxHole);
+                           pA->SetValue(param);
+          @@ -1587,7 +1597,7 @@
+                   if (gdata[gn].sailIdx[i] == sn)
+                       break;
+           
+          -    if (m_nMastCreatedCharacter >= 0 && slist[sn] != nullptr)
+          +    if (m_nMastCreatedCharacter >= 0 && slist[sn] != nullptr && gdata[oldg].speed_m > .001f)
+                   core.Event("DoSailHole", "llssllllf", -1, m_nMastCreatedCharacter, (m_sMastName == nullptr ? "#" : m_sMastName),
+                              slist[sn]->hostNode->GetName(), slist[sn]->groupNum, slist[sn]->GetMaxHoleCount(),
+                              (1 << slist[sn]->GetMaxHoleCount()) - 1, slist[sn]->GetMaxHoleCount(),
+          --- a/src/libs/ship/src/ship_utils.cpp
+          +++ b/src/libs/ship/src/ship_utils.cpp
+          @@ -1,6 +1,8 @@
+           #include "shared/mast_msg.h"
+           #include "ship.h"
+           #include "string_compare.hpp"
+          +#include <algorithm>
+          +#include <vector>
+           
+           #define MAST_IDENTIFY "mast"
+           #define MAST_FIRST 1
+          @@ -215,23 +217,53 @@
+           
+                       sprintf_s(str, "%s", pNode->GetName());
+                       auto *pAMast = pAMasts->FindAClass(pAMasts, str);
+          -            if (pAMast && pAMast->GetAttributeAsFloat() >= 1.0f)
+          -            {
+          -                pM->fDamage = 1.0f;
+          -                pM->bBroken = true;
+          -                entid_t ent;
+          -                ent = core.CreateEntity("mast");
+          -                core.Send_Message(ent, "lpii", MSG_MAST_SETGEOMETRY, pNode, GetId(), GetModelEID());
+          -                core.EraseEntity(ent);
+          -                // iIdx--;
+          -            }
+          -            else
+          -                pAMasts->SetAttributeUseFloat(str, 0.0f);
+          +            pM->fDamage = pAMast ? std::clamp(pAMast->GetAttributeAsFloat(), 0.f, 1.f) : 0.f;
+          +            pM->bBroken = pM->fDamage >= 1.f;
+          +            pAMasts->SetAttributeUseFloat(str, pM->fDamage);
+           
+                       iNumMasts++;
+                   }
+                   iIdx++;
+               }
+          +    // Collect before changing the model, and only detach top-level broken subtrees.
+          +    // Saved geometry must disappear before sails/ropes/flags register any node pointers.
+          +    std::vector<NODE *> broken;
+          +    for (const auto &mast : pMasts)
+          +        if (mast.bBroken && mast.pNode && mast.pNode->parent)
+          +            broken.push_back(mast.pNode);
+          +
+          +    const auto isBroken = [&](NODE *node) {
+          +        return std::find(broken.begin(), broken.end(), node) != broken.end();
+          +    };
+          +    std::vector<NODE *> detach;
+          +    for (auto *node : broken)
+          +    {
+          +        bool ancestorBroken = false;
+          +        for (auto *parent = node->parent; parent; parent = parent->parent)
+          +            if (isBroken(parent))
+          +            {
+          +                ancestorBroken = true;
+          +                break;
+          +            }
+          +        if (!ancestorBroken)
+          +            detach.push_back(node);
+          +    }
+          +    auto *mastAttrs = GetACharacter()->FindAClass(GetACharacter(), "Ship.Masts");
+          +    for (auto &mast : pMasts)
+          +    {
+          +        for (auto *node = mast.pNode; node; node = node->parent)
+          +            if (isBroken(node))
+          +            {
+          +                if (mastAttrs)
+          +                    mastAttrs->SetAttributeUseFloat(mast.pNode->GetName(), 1.f);
+          +                mast.fDamage = 1.f;
+          +                mast.bBroken = true;
+          +                mast.pNode = nullptr;
+          +                break;
+          +            }
+          +    }
+          +    for (auto *node : detach)
+          +        core.EraseEntity(node->Unlink2Model());
+               return true;
+           }
+           
+          @@ -294,7 +326,10 @@
+                           // iIdx--;
+                       }
+                       else
+          -                pAHulls->SetAttributeUseFloat(str, 0.0f);
+          +            {
+          +                pM->fDamage = pAHull ? std::clamp(pAHull->GetAttributeAsFloat(), 0.f, 1.f) : 0.f;
+          +                pAHulls->SetAttributeUseFloat(str, pM->fDamage);
+          +            }
+           
+                       iNumHulls++;
+                   }
+          --- a/src/libs/ship/src/ship.cpp
+          +++ b/src/libs/ship/src/ship.cpp
+          @@ -1,4 +1,5 @@
+           #include "ship.h"
+          +#include <algorithm>
+           
+           #include <chrono>
+           
+          @@ -823,7 +824,8 @@
+                           {
+                               pV = core.Event(SHIP_MAST_DAMAGE, "llffffa", SHIP_MAST_TOUCH_ISLAND, pM->iMastNum, v1.x, v1.y, v1.z,
+                                               pM->fDamage, GetACharacter());
+          -                    pM->fDamage = Clamp(pV->GetFloat());
+          +                    if (pV)
+          +                        pM->fDamage = Clamp(pV->GetFloat());
+                           }
+           
+                           MastFall(pM);
+          @@ -947,7 +949,16 @@
+           
+           void SHIP::HullFall(hull_t *pM)
+           {
+          -    if (pM && pM->pNode && pM->fDamage >= 1.0f)
+          +    if (pM && pM->pNode && !pM->bBroken)
+          +    {
+          +        auto *damage = GetACharacter()->FindAClass(GetACharacter(), "Ship.Hulls");
+          +        if (!damage)
+          +            damage = GetACharacter()->CreateSubAClass(GetACharacter(), "Ship.Hulls");
+          +        const float value = std::clamp(pM->fDamage, 0.f, 1.f);
+          +        if (damage && damage->GetAttributeAsFloat(pM->pNode->GetName(), -1.f) != value)
+          +            damage->SetAttributeUseFloat(pM->pNode->GetName(), value);
+          +    }
+          +    if (pM && pM->pNode && !pM->bBroken && pM->fDamage >= 1.0f)
+               {
+                   entid_t ent;
+                   ent = core.CreateEntity("hull");
+          @@ -968,7 +979,16 @@
+           
+           void SHIP::MastFall(mast_t *pM)
+           {
+          -    if (pM && pM->pNode && pM->fDamage >= 1.0f)
+          +    if (pM && pM->pNode && !pM->bBroken)
+          +    {
+          +        auto *damage = GetACharacter()->FindAClass(GetACharacter(), "Ship.Masts");
+          +        if (!damage)
+          +            damage = GetACharacter()->CreateSubAClass(GetACharacter(), "Ship.Masts");
+          +        const float value = std::clamp(pM->fDamage, 0.f, 1.f);
+          +        if (damage && damage->GetAttributeAsFloat(pM->pNode->GetName(), -1.f) != value)
+          +            damage->SetAttributeUseFloat(pM->pNode->GetName(), value);
+          +    }
+          +    if (pM && pM->pNode && !pM->bBroken && pM->fDamage >= 1.0f)
+               {
+                   int32_t iNum, iBase;
+                   char cMastNodeName[256];
+          @@ -1476,6 +1496,7 @@
+           
+               model_id = core.CreateEntity("MODELR");
+               core.Send_Message(GetModelEID(), "ls", MSG_MODEL_LOAD_GEO, temp_str);
+          +    BuildMasts();
+               core.AddToLayer(HULL_TRACE, GetModelEID(), 10);
+               core.AddToLayer(SUN_TRACE, GetModelEID(), 10);
+               core.AddToLayer(MAST_SHIP_TRACE, GetId(), 10);
+          @@ -1609,20 +1630,7 @@
+           
+               // add fireplaces
+               ScanShipForFirePlaces();
+          -    // add masts
+          -    BuildMasts();
+          -
+          -    if (const auto pShipsLights = static_cast<IShipLights *>(core.GetEntityPointer(shipLights)))
+          -    {
+          -        for (int32_t i = 0; i < iNumMasts; i++)
+          -        {
+          -            if (pMasts[i].bBroken)
+          -            {
+          -                pShipsLights->KillMast(this, pMasts[i].pNode, true);
+          -            }
+          -        }
+          -    }
+          -
+          +    // Mast restoration already ran before rigging initialization.
+               BuildHulls();
+           
+               // create model upper ship if needed
+          @@ -1796,7 +1804,8 @@
+                           const CVECTOR v1 = vSrc + fRes * (vDst - vSrc);
+                           VDATA *pV = core.Event(SHIP_MAST_DAMAGE, "llffffal", SHIP_MAST_TOUCH_BALL, pM->iMastNum, v1.x, v1.y,
+                                                  v1.z, pM->fDamage, GetACharacter(), iBallOwner);
+          -                pM->fDamage = Clamp(pV->GetFloat());
+          +                if (pV)
+          +                    pM->fDamage = Clamp(pV->GetFloat());
+                           MastFall(pM);
+                       }
+                   }
+          @@ -2078,8 +2087,10 @@
+                   pMasts[i].vSrc = pSL->LoadVector();
+                   pMasts[i].vDst = pSL->LoadVector();
+                   pMasts[i].iMastNum = pSL->LoadLong();
+          -        pMasts[i].bBroken = pSL->LoadDword() != 0;
+          +        pMasts[i].bBroken = (pSL->LoadDword() != 0) || !pMasts[i].pNode;
+                   pMasts[i].fDamage = pSL->LoadFloat();
+          +        if (pMasts[i].bBroken)
+          +            pMasts[i].fDamage = 1.f;
+               }
+           
+               iNumHulls = pSL->LoadLong();
+          --- a/src/libs/mast/src/mast.cpp
+          +++ b/src/libs/mast/src/mast.cpp
+          @@ -219,21 +219,14 @@
+               if (pVAI != nullptr)
+                   pA = pVAI->GetACharacter();
+           
+          -    ATTRIBUTES *pAMasts = nullptr;
+          -    if (pA != nullptr)
+          -        pAMasts = pA->FindAClass(pA, "Ship.Masts");
+          -    float fMastDamage = 0.f;
+          -    if (pAMasts != nullptr)
+          -        fMastDamage = pAMasts->GetAttributeAsFloat((char *)mastNodePointer->GetName(), 0.f);
+               int32_t chrIdx = -1;
+               if (pA != nullptr)
+                   chrIdx = pA->GetAttributeAsDword("index", -1);
+          -    core.Event("EventMastFall", "lsl", chrIdx, mastNodePointer->GetName(), fMastDamage < 1.f);
+          -    if (fMastDamage < 1.f)
+          -    {
+          -        if (sailEI)
+          -            core.Send_Message(sailEI, "lls", MSG_SAIL_MAST_PROCESSING, chrIdx, mastNodePointer->GetName());
+          -    }
+          +    // MAST entities now only represent live falls; saved missing masts are
+          +    // detached during ship build. Ship.MastFall already wrote 1 before this call.
+          +    core.Event("EventMastFall", "lsl", chrIdx, mastNodePointer->GetName(), 1);
+          +    if (sailEI && chrIdx >= 0)
+          +        core.Send_Message(sailEI, "lls", MSG_SAIL_MAST_PROCESSING, chrIdx, mastNodePointer->GetName());
+           
+               if (mastNodePointer != nullptr) //~!~
+               {
+          STORM_FIXES_V43_PATCH
+          git apply --check "$RUNNER_TEMP/fixes-v43.patch"
+          git apply "$RUNNER_TEMP/fixes-v43.patch"
+
+      - name: Besatzung und leere Schiffe V44
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/fixes-v44.patch" <<'STORM_FIXES_V44_PATCH'
+          --- a/src/libs/ship/src/ship.cpp
+          +++ b/src/libs/ship/src/ship.cpp
+          @@ -14,6 +14,18 @@
+           #include "ship_lights.h"
+           #include "track.h"
+           
+          +namespace
+          +{
+          +// Only explicit zero crew disables a ship; scenery and missing legacy attrs retain their behavior.
+          +bool BnhUncrewed(ATTRIBUTES *character)
+          +{
+          +    if (!character)
+          +        return false;
+          +    const auto *crew = character->FindAClass(character, "Ship.Crew.Quantity");
+          +    return crew && crew->GetAttributeAsFloat() <= 0.0f;
+          +}
+          +}
+          +
+           CREATE_CLASS(SHIP)
+           
+           CREATE_CLASS(ShipLights)
+          @@ -89,7 +101,8 @@
+                   }
+               }
+           
+          -    SetSailState(fNewSailState);
+          +    // Initialization must always clear the constructor NAN, even with no crew.
+          +    fSailState = BnhUncrewed(GetACharacter()) ? 0.0f : fNewSailState;
+           }
+           
+           SHIP::~SHIP()
+          @@ -414,7 +427,7 @@
+               // Update position
+               // if (!isDead())
+               {
+          -        auto k = KNOTS2METERS(((bSetFixed) ? fFixedSpeed : State.vSpeed.z)) * dtime;
+          +        auto k = KNOTS2METERS(((bSetFixed && !BnhUncrewed(GetACharacter())) ? fFixedSpeed : State.vSpeed.z)) * dtime;
+                   State.vPos.z += k * cosf(State.vAng.y);
+                   State.vPos.x += k * sinf(State.vAng.y);
+           
+          @@ -640,7 +653,7 @@
+               CalculateImmersion(); //
+           
+               core.Send_Message(sail_id, "lipf", MSG_SAIL_GET_SPEED, GetId(), &Strength[STRENGTH_MAIN].vSpeed.z, fSailState);
+          -    if (isDead())
+          +    if (isDead() || BnhUncrewed(GetACharacter()))
+                   Strength[STRENGTH_MAIN].vSpeed.z = 0.0f;
+           
+               vPos = State.vPos;
+          @@ -835,7 +848,7 @@
+               // key states
+               Strength[STRENGTH_MAIN].vRotate.y = 0.0f;
+           
+          -    if (bMainCharacter && (!pAShipStopped || pAShipStopped->GetAttributeAsDword() == 0))
+          +    if (bMainCharacter && !BnhUncrewed(GetACharacter()) && (!pAShipStopped || pAShipStopped->GetAttributeAsDword() == 0))
+               {
+                   CONTROL_STATE cs, cs1;
+                   core.Controls->GetControlState("Ship_TurnLeft", cs);
+          @@ -1189,12 +1202,14 @@
+           
+           float SHIP::GetMaxSpeedZ()
+           {
+          +    if (BnhUncrewed(GetACharacter())) return 0.0f;
+               auto *pAMaxSpeedZ = GetACharacter()->FindAClass(GetACharacter(), "Ship.MaxSpeedZ");
+               return (pAMaxSpeedZ) ? pAMaxSpeedZ->GetAttributeAsFloat() : 0.0f;
+           }
+           
+           float SHIP::GetMaxSpeedY()
+           {
+          +    if (BnhUncrewed(GetACharacter())) return 0.0f;
+               auto *pAMaxSpeedY = GetACharacter()->FindAClass(GetACharacter(), "Ship.MaxSpeedY");
+               return (pAMaxSpeedY) ? pAMaxSpeedY->GetAttributeAsFloat() : 0.0f;
+           }
+          @@ -1918,6 +1933,7 @@
+           
+           void SHIP::SetSailState(float fSpeed)
+           {
+          +    if (BnhUncrewed(GetACharacter())) return;
+               fSailState = fSpeed;
+           }
+           
+          @@ -1928,7 +1944,7 @@
+           
+           void SHIP::SetRotate(float fRotSpd)
+           {
+          -    Strength[0].vRotate.y = fRotSpd;
+          +    Strength[0].vRotate.y = BnhUncrewed(GetACharacter()) ? 0.0f : fRotSpd;
+           }
+           
+           float SHIP::GetRotate()
+          --- a/src/libs/sea_ai/src/ai_cannon.h
+          +++ b/src/libs/sea_ai/src/ai_cannon.h
+          @@ -50,6 +50,13 @@
+               void Init(AIAttributesHolder *_pAHolder, entid_t eid, GEOS::LABEL &lbl);
+           
+               void Execute(float fDeltaTime);
+          +    // Keep an already-loaded ball but abandon a shot that lost its crew.
+          +    void CancelQueuedFire()
+          +    {
+          +        if (!bFired) return;
+          +        bFired = false;
+          +        bReady2Fire = !bEmpty && !bRecharged && !isDamaged();
+          +    }
+           
+               static float CalcMaxFireDistance(float fFireHeight, float fSpeedV0, float fAngle);
+           
+          --- a/src/libs/sea_ai/src/ai_ship_cannon_controller.cpp
+          +++ b/src/libs/sea_ai/src/ai_ship_cannon_controller.cpp
+          @@ -10,6 +10,15 @@
+           
+           namespace
+           {
+          +// Only explicit zero crew disables a ship; scenery and missing legacy attrs retain their behavior.
+          +bool BnhUncrewed(ATTRIBUTES *character)
+          +{
+          +    if (!character)
+          +        return false;
+          +    const auto *crew = character->FindAClass(character, "Ship.Crew.Quantity");
+          +    return crew && crew->GetAttributeAsFloat() <= 0.0f;
+          +}
+          +
+           // Match the game's GetCompanionIndex/main-character fleet list, not nation
+           // or diplomatic friendship. No events or attribute creation in rendering.
+           bool IsPlayerFleetShip(AIShip *ship, bool includeCompanions)
+          @@ -189,6 +198,7 @@
+           bool AIShipCannonController::Fire2Position(AISHIP_BORT &bort, const CVECTOR &vFirePos, float fFireHeight,
+                                                     bool directionOnly)
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+               const auto bEnoughBalls = isHaveEnoughBallsForBort(bort);
+               if (!bEnoughBalls)
+                   bNotEnoughBalls = true;
+          @@ -239,6 +249,7 @@
+           
+           bool AIShipCannonController::Fire(const CVECTOR &vFireCamPos, const CVECTOR &vFireDir)
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+               const auto vOurPos = GetAIShip()->GetPos();
+               const auto fSpeedV0 = GetSpeedV0();
+           
+          @@ -268,6 +279,7 @@
+           
+           bool AIShipCannonController::Fire(const CVECTOR &vFirePos)
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+               auto bortIt = GetFirstFireBort(vFirePos);
+               while (IsValid(bortIt))
+               {
+          @@ -279,6 +291,7 @@
+           
+           bool AIShipCannonController::Fire(AIShip *pEnemy)
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+               Assert(pEnemy);
+               Assert(AIBalls::pAIBalls);
+           
+          @@ -337,6 +350,20 @@
+           void AIShipCannonController::Execute(float fDeltaTime)
+           {
+               UpdateParameters();
+          +    auto *character = GetAIShip()->GetACharacter();
+          +    if (BnhUncrewed(character))
+          +    {
+          +        auto *borts = character->FindAClass(character, "Ship.Cannons.Borts");
+          +        for (auto &bort : aShipBorts)
+          +        {
+          +            bort.fChargePercent = 0.0f;
+          +            for (auto &cannon : bort.aCannons) cannon.CancelQueuedFire();
+          +            if (auto *attr = borts ? borts->GetAttributeClass(bort.sName.c_str()) : nullptr)
+          +                attr->SetAttributeUseFloat("ChargeRatio", 0.0f);
+          +        }
+          +        // Freeze action timers rather than consume ammunition or repair guns.
+          +        return;
+          +    }
+           
+               const CVECTOR vOurPos = GetAIShip()->GetPos();
+           
+          @@ -584,6 +611,7 @@
+           
+           bool AIShipCannonController::isCanFire(const CVECTOR &vCamDir) const
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+               const CVECTOR vEnemyDir = !CVECTOR(vCamDir.x, 0.0f, vCamDir.z);
+               for (const auto &bort : aShipBorts)
+               {
+          @@ -619,6 +647,7 @@
+           bool AIShipCannonController::isCanFireBort(const AISHIP_BORT &bort, const CVECTOR &vFirePos,
+                                                      float *pfZapasDistance, bool directionOnly) const
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+               if (bort.aCannons.empty())
+                   return false;
+               if (bort.isBortDamaged())
+          @@ -737,11 +766,13 @@
+           
+           bool AIShipCannonController::isCanFirePos(const CVECTOR &vFirePos)
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+               return IsValid(GetFirstFireBort(vFirePos));
+           }
+           
+           bool AIShipCannonController::isCanFire(AIShip *pEnemy)
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+               Assert(pEnemy);
+               return IsValid(GetFirstFireBort(pEnemy->GetPos()));
+           }
+          @@ -766,7 +797,7 @@
+                   // Normal gameplay: render sectors only for the player-controlled flagship.
+                   // Companion, friendly, neutral and enemy ships retain their combat logic.
+                   auto *const ship = GetAIShip();
+          -        if (!ship || !ship->GetACharacter() || ship->isDead() || !AIHelper::pRS)
+          +        if (!ship || !ship->GetACharacter() || ship->isDead() || BnhUncrewed(ship->GetACharacter()) || !AIHelper::pRS)
+                       return;
+           
+                   const auto &settings = cannon_sector_render::GetSettings();
+          @@ -1185,8 +1216,11 @@
+                       if (!bHaveEnoughBalls)
+                           bNotEnoughBalls = true;
+           
+          -            for (auto &aCannon : bort.aCannons)
+          -                aCannon.QuickRecharge(bHaveEnoughBalls);
+          +            if (BnhUncrewed(pACharacter))
+          +                bReload = true;
+          +            else
+          +                for (auto &aCannon : bort.aCannons)
+          +                    aCannon.QuickRecharge(bHaveEnoughBalls);
+                   }
+               }
+           
+          @@ -1249,6 +1283,7 @@
+           
+           void AIShipCannonController::Reload()
+           {
+          +    if (BnhUncrewed(GetAIShip()->GetACharacter())) { bReload = true; return; }
+               Unload();
+               bReload = true;
+           }
+          STORM_FIXES_V44_PATCH
+          git apply --check "$RUNNER_TEMP/fixes-v44.patch"
+          git apply "$RUNNER_TEMP/fixes-v44.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -7882,9 +8609,162 @@ jobs:
             throw "engine.exe fehlt im Build-Verzeichnis"
           }
 
+      - name: V44 Skriptpatch zum Engine-Artefakt hinzufuegen
+        shell: bash
+        run: |
+          base64 -d > build/default/Release/BNH-Besatzung-V44.zip <<'BNH_V44_SCRIPT_ZIP'
+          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
+          BNH_V44_SCRIPT_ZIP
+
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v41.1-Windows-x64
+          name: BNH-Schusssektoren-v44-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

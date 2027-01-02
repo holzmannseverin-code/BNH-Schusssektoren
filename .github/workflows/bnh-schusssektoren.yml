@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V55 - Windherkunft und Talente
+name: BNH Schusssektoren V57 - Kanonenreichweite und freie Sicht
 
 on:
   workflow_dispatch:
@@ -9159,6 +9159,346 @@ jobs:
           git apply --check "$RUNNER_TEMP/wind-from-v55.patch"
           git apply "$RUNNER_TEMP/wind-from-v55.patch"
 
+      - name: Kanonenreichweite und freie Sicht V57
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/range-sight-v57.patch" <<'STORM_BNH_V57_PATCH'
+          --- /dev/null
+          +++ b/src/libs/sea_ai/src/bnh57_range_guard.h
+          @@ -0,0 +1,33 @@
+          +#pragma once
+          +#include <algorithm>
+          +#include <cmath>
+          +
+          +namespace bnh57
+          +{
+          +// A strict horizontal cap, shared by targeting and projectile expiry.
+          +inline bool validRange(float value) { return std::isfinite(value) && value > 0.0f; }
+          +inline float manualRange(float ballistic, float cap)
+          +{
+          +    if (!std::isfinite(ballistic) || ballistic <= 0.0f) return 0.0f;
+          +    return validRange(cap) ? std::min(ballistic, cap) : ballistic;
+          +}
+          +// Geometry trace returns a fraction along the segment, or >1 on a miss.
+          +// A tiny endpoint tolerance permits a target standing on a fort wall.
+          +inline bool clearTrace(float fraction)
+          +{
+          +    return std::isfinite(fraction) && fraction >= 0.999f;
+          +}
+          +struct RangeStep { float fraction; bool expired; bool trace; };
+          +// Projectile paths are radial in X/Z, even with HeightMultiply.
+          +// Clip BEFORE collision checks so a large frame cannot cause an
+          +// out-of-range hit. Positive legacy / fort distances never use this.
+          +inline RangeStep clipStep(float previous, float next, float cap)
+          +{
+          +    if (!validRange(cap) || !std::isfinite(previous) || !std::isfinite(next))
+          +        return {0.f, true, false};
+          +    if (previous >= cap) return {0.f, true, false};
+          +    if (next < cap) return {1.f, false, true};
+          +    if (next <= previous) return {0.f, true, false};
+          +    return {std::clamp((cap - previous) / (next - previous), 0.f, 1.f), true, true};
+          +}
+          +}
+          --- a/src/libs/sea_ai/src/ai_ship_cannon_controller.cpp
+          +++ b/src/libs/sea_ai/src/ai_ship_cannon_controller.cpp
+          @@ -7,6 +7,7 @@
+           #include "ai_ship.h"
+           #include "math_inlines.h"
+           #include "cannon_sector_render.h"
+          +#include "bnh57_range_guard.h"
+           
+           namespace
+           {
+          @@ -59,6 +60,31 @@
+               return false;
+           }
+           
+          +// Read the per-ship script values. Old script installs retain their original
+          +// ballistic range until the V57 script patch is installed.
+          +float Bnh57Range(AIShip *ship)
+          +{
+          +    auto *character = ship->GetACharacter();
+          +    const auto *cannons = character ? character->FindAClass(character, "Ship.Cannons") : nullptr;
+          +    return cannons ? cannons->GetAttributeAsFloat("BNH57Range", 0.f) : 0.f;
+          +}
+          +
+          +bool Bnh57Visible(AIShip *ship, const CVECTOR &origin, const CVECTOR &target)
+          +{
+          +    auto *character = ship->GetACharacter();
+          +    const auto *cannons = character ? character->FindAClass(character, "Ship.Cannons") : nullptr;
+          +    const float sight = cannons ? cannons->GetAttributeAsFloat("BNH57Sight", -1.f) : -1.f;
+          +    if (sight >= 0.f && std::hypot(target.x - origin.x, target.z - origin.z) > sight)
+          +        return false;
+          +    if (!AIHelper::pIsland)
+          +        return true;
+          +    CVECTOR end = target;
+          +    // Target ship positions sit near the waterline. Test a point on the
+          +    // exposed hull rather than a submerged point on the keel.
+          +    end.y = std::max(end.y, 0.5f);
+          +    return bnh57::clearTrace(AIHelper::pIsland->Trace(origin, end));
+          +}
+          +
+           // The actual controller compares a horizontal unit vector with the live
+           // direction's dot product. Match that threshold even when the ship pitches.
+           float LiveSectorHalfAngle(float directionX, float directionZ, float cosine)
+          @@ -85,7 +111,7 @@
+               const float horizontal = std::hypot(v.x, v.z);
+               const float dist = std::hypot(horizontal, v.y);
+               if (!std::isfinite(horizontal) || horizontal <= 0.000001f ||
+          -        !std::isfinite(dist) || !std::isfinite(range) || range <= 0.0f || dist > range)
+          +        !std::isfinite(dist) || !std::isfinite(range) || range <= 0.0f || horizontal > range)
+                   return false;
+               const float batteryDot = (v.x * batteryDirection.x + v.z * batteryDirection.z) / horizontal;
+               const float gunDot = (v.x * gunDirection.x + v.y * gunDirection.y + v.z * gunDirection.z) / dist;
+          @@ -93,7 +119,7 @@
+               if (!(batteryDot > cosine) || !(gunDot >= 0.3f))
+                   return false;
+               if (margin)
+          -        *margin = range - dist;
+          +        *margin = range - horizontal;
+               return true;
+           }
+           
+          @@ -191,8 +217,10 @@
+           {
+               if (cannon.isDamaged() || !std::isfinite(bort.fSpeedV0) || bort.fSpeedV0 <= 0.0f)
+                   return false;
+          -    return GunReachesPosition(cannon.GetPos(), cannon.GetDir(), bort.vDirection, bort.fCosFireZone,
+          -                              bort.fMaxFireDistance, position, margin);
+          +    const CVECTOR origin = cannon.GetPos();
+          +    return GunReachesPosition(origin, cannon.GetDir(), bort.vDirection, bort.fCosFireZone,
+          +                              bort.fMaxFireDistance, position, margin)
+          +        && Bnh57Visible(GetAIShip(), origin, position);
+           }
+           
+           bool AIShipCannonController::Fire2Position(AISHIP_BORT &bort, const CVECTOR &vFirePos, float fFireHeight,
+          @@ -209,9 +237,11 @@
+               // Enemy AI keeps its original full-battery salvo cadence.
+               if (!individualFire && !bort.isCharged())
+                   return false;
+          -    const bool individualTarget = !directionOnly && individualFire;
+          +    const CVECTOR target = vFirePos + CVECTOR(0.f, fFireHeight, 0.f);
+               const auto canShoot = [&](const AICannon &cannon) {
+          -        return cannon.CanFireNow() && (!individualTarget || CanCannonReach(bort, cannon, vFirePos));
+          +        // Auto-targeting checks the gun's own clear line to the hull.
+          +        // Manual camera shots deliberately do not require a visible enemy.
+          +        return cannon.CanFireNow() && (directionOnly || CanCannonReach(bort, cannon, target));
+               };
+               if (std::none_of(bort.aCannons.begin(), bort.aCannons.end(), canShoot))
+                   return false;
+          @@ -276,8 +306,10 @@
+               auto bortIt = GetFirstFireBort(vTempFirePos, nullptr, true);
+               while (IsValid(bortIt))
+               {
+          -        const float fMaxDist = AICannon::CalcMaxFireDistance(bortIt->fOurBortFireHeight + vOurPos.y, fSpeedV0, fAngle);
+          -
+          +        const float fMaxDist = bnh57::manualRange(
+          +        AICannon::CalcMaxFireDistance(bortIt->fOurBortFireHeight + vOurPos.y, fSpeedV0, fAngle), Bnh57Range(GetAIShip()));
+          +
+          +        if (fMaxDist <= 0.0f) { bortIt = GetNextFireBort(bortIt, vTempFirePos, nullptr, true); continue; }
+                   CVECTOR vFirePos = vFireCamPos + fMaxDist * !vFireDir;
+                   vFirePos.y = 0.0f;
+           
+          @@ -304,7 +336,7 @@
+           bool AIShipCannonController::Fire(AIShip *pEnemy)
+           {
+               if (BnhUncrewed(GetAIShip()->GetACharacter())) return false;
+          -    Assert(pEnemy);
+          +    if (!pEnemy || pEnemy->isDead() || !isCanFire(pEnemy)) return false;
+               Assert(AIBalls::pAIBalls);
+           
+               VDATA *pVData = core.Event(CANNON_GET_FIRE_HEIGHT, "aa", GetAIShip()->GetACharacter(), pEnemy->GetACharacter());
+          @@ -318,6 +350,7 @@
+               const float fDistance = GetAIShip()->GetDistance(*pEnemy);
+               const float fSpeedV0 = GetSpeedV0();
+               const float fRealSpeedV0 = fSpeedV0 * AIBalls::pAIBalls->GetMultiplier();
+          +    if (!std::isfinite(fRealSpeedV0) || fRealSpeedV0 <= 0.0f) return false;
+               const float fSpeedZ = pEnemy->GetShipBasePointer()->GetCurrentSpeed();
+               const float fAng = pEnemy->GetShipBasePointer()->GetAng().y;
+           
+          @@ -353,8 +386,8 @@
+                       }
+           
+                       Fire2Position(*bortIt, vFirePos, fFireHeight);
+          -            bortIt = GetNextFireBort(bortIt, vFirePos);
+          -        }
+          +        }
+          +        bortIt = GetNextFireBort(bortIt, vFirePos);
+               }
+               return true;
+           }
+          @@ -421,8 +454,11 @@
+                   if (!bort.aCannons.empty())
+                   {
+                       // set maximum MaxFireDistance for all cannons
+          -            const float fMaxBortFireDistance =
+          +            const float cap = Bnh57Range(GetAIShip());
+          +            const float fMaxBortFireDistance = bnh57::validRange(cap) ? -cap :
+                           AICannon::CalcMaxFireDistance(bort.fOurBortFireHeight + vOurPos.y, GetSpeedV0(), bort.fFireAngMax);
+          +            // Negative value tags a V57 ship projectile in an existing
+          +            // serialized float. No save format change; forts remain positive.
+                       for (auto &aCannon : bort.aCannons)
+                       {
+                           aCannon.SetMaxFireDistance(fMaxBortFireDistance);
+          @@ -516,7 +552,8 @@
+               {
+                   if (!bort.aCannons.empty())
+                   {
+          -            const float fMaxFireDistance =
+          +            const float cap = Bnh57Range(GetAIShip());
+          +            const float fMaxFireDistance = bnh57::validRange(cap) ? cap :
+                           AICannon::CalcMaxFireDistance(bort.fOurBortFireHeight + vOurPos.y, fSpeedV0,
+                                                         GetBortHeightAngle(bort) + bort.fFireAngMax);
+                       if (bMaxFireDistance && fDistance < fMaxFireDistance)
+          @@ -540,7 +577,9 @@
+                   if (!bort.aCannons.empty())
+                   {
+                       bort.fSpeedV0 = fSpeedV0;
+          -            bort.fMaxFireDistance = AICannon::CalcMaxFireDistance(bort.fOurBortFireHeight + vOurPos.y, fSpeedV0, GetBortHeightAngle(
+          +            const float cap = Bnh57Range(GetAIShip());
+          +            bort.fMaxFireDistance = bnh57::validRange(cap) ? cap :
+          +                AICannon::CalcMaxFireDistance(bort.fOurBortFireHeight + vOurPos.y, fSpeedV0, GetBortHeightAngle(
+                                                                                      bort) + bort.fFireAngMax);
+                       const float fDir = bort.fFireDir;
+                       float fZone = bort.fFireZone;
+          @@ -589,7 +628,8 @@
+                   return {1e5f, 0.0f, 1e5f};
+               }
+           
+          -    const float fMaxDist = AICannon::CalcMaxFireDistance(bortIt->fOurBortFireHeight + vOurPos.y, fSpeedV0, fAngle);
+          +    const float fMaxDist = bnh57::manualRange(
+          +        AICannon::CalcMaxFireDistance(bortIt->fOurBortFireHeight + vOurPos.y, fSpeedV0, fAngle), Bnh57Range(GetAIShip()));
+               if (fDistance > fMaxDist)
+                   fDistance = fMaxDist;
+           
+          @@ -620,7 +660,8 @@
+                   return {1e5f, 0.0f, 1e5f};
+               }
+           
+          -    const float fMaxDist = AICannon::CalcMaxFireDistance(bortIt->fOurBortFireHeight + vOurPos.y, fSpeedV0, fAngle);
+          +    const float fMaxDist = bnh57::manualRange(
+          +        AICannon::CalcMaxFireDistance(bortIt->fOurBortFireHeight + vOurPos.y, fSpeedV0, fAngle), Bnh57Range(GetAIShip()));
+           
+               return vOurPos + fMaxDist * !vFireDir;
+           }
+          @@ -669,7 +710,7 @@
+               if (bort.isBortDamaged())
+                   return false;
+           
+          -    if (!directionOnly && IsPlayerFleetShip(GetAIShip(), true))
+          +    if (!directionOnly)
+               {
+                   bool reachable = false;
+                   float bestMargin = 0.0f;
+          @@ -693,7 +734,7 @@
+               const float fFireDist = sqrtf(~(vFirePos - pOurAIShip->GetPos()));
+           
+               // check distance limit
+          -    if (fFireDist > bort.fMaxFireDistance)
+          +    if (!directionOnly && fFireDist > bort.fMaxFireDistance)
+                   return false;
+           
+               const float fY0 = vFireDir | bort.vDirection;
+          @@ -737,8 +778,10 @@
+                           continue;
+           
+                       const float fSpeedV0 = GetSpeedV0();
+          -            const float fMaxFireDistance = AICannon::CalcMaxFireDistance(bort->fOurBortFireHeight + vOurPos.y, fSpeedV0,
+          -                                                                         GetBortHeightAngle(*bort) + bort->fFireAngMax);
+          +            const float cap = Bnh57Range(GetAIShip());
+          +            const float fMaxFireDistance = bnh57::validRange(cap) ? cap :
+          +                AICannon::CalcMaxFireDistance(bort->fOurBortFireHeight + vOurPos.y, fSpeedV0,
+          +                                               GetBortHeightAngle(*bort) + bort->fFireAngMax);
+                       if (fFireDist > fMaxFireDistance)
+                           continue;
+                       if (fMaxFireDistance - fFireDist < fZapasDistance)
+          --- a/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_navigator.cpp
+          @@ -467,6 +467,9 @@
+           
+               // visibility radius on the minimap
+               m_fWorldRad = BIUtils::GetFloatFromAttr(pARoot, "horizontRadius", 400.f);
+          +    // V57: share the same scale for the actual ranges AND contacts.
+          +    // 4000 units = about 1333 yards, enough for the longest normal battery.
+          +    if (m_fWorldRad < 4000.f) m_fWorldRad = 4000.f;
+               m_fMinScale = BIUtils::GetFloatFromAttr(pARoot, "minScale", .01f);
+               m_fMaxScale = BIUtils::GetFloatFromAttr(pARoot, "maxScale", 2.f);
+               m_fCurScale = m_fDefaultScale = BIUtils::GetFloatFromAttr(pARoot, "curScale", 1.f);
+          --- a/src/libs/sea_ai/src/ai_balls.cpp
+          +++ b/src/libs/sea_ai/src/ai_balls.cpp
+          @@ -1,4 +1,5 @@
+           #include "ai_balls.h"
+          +#include "bnh57_range_guard.h"
+           #include <algorithm>
+           #include <cmath>
+           #include "string_compare.hpp"
+          @@ -261,7 +262,7 @@
+           
+                       AttributesPointer->SetAttributeUseDword("CurrentBallCannonType", pBall->dwCannonType);
+                       AttributesPointer->SetAttributeUseFloat("CurrentBallDistance", sqrtf(~(pBall->vPos - pBall->vFirstPos)));
+          -            AttributesPointer->SetAttributeUseFloat("CurrentMaxBallDistance", pBall->fMaxFireDistance);
+          +            AttributesPointer->SetAttributeUseFloat("CurrentMaxBallDistance", std::abs(pBall->fMaxFireDistance));
+           
+                       // update ball time
+                       pBall->fTime += fDeltaTime * fDeltaTimeMultiplier * pBall->fTimeSpeedMultiply;
+          @@ -284,6 +285,20 @@
+           
+                       pBall->vPos += pBall->vFirstPos;
+           
+          +            // V57-tagged ship projectiles use a negative serialized max
+          +            // distance; old saves and fort shells retain the native path.
+          +            bool expired = false;
+          +            bool traceSegment = true;
+          +            if (pBall->fMaxFireDistance < 0.0f)
+          +            {
+          +                const auto horizontal = [&](const CVECTOR &pos) {
+          +                    return std::hypot(pos.x - pBall->vFirstPos.x, pos.z - pBall->vFirstPos.z);
+          +                };
+          +                const auto step = bnh57::clipStep(horizontal(vSrc), horizontal(pBall->vPos), -pBall->fMaxFireDistance);
+          +                expired = step.expired;
+          +                traceSegment = step.trace;
+          +                pBall->vPos = vSrc + (pBall->vPos - vSrc) * step.fraction;
+          +            }
+                       vDst = pBall->vPos;
+           
+                       if (!pBall->sBallEvent.empty())
+          @@ -291,7 +306,7 @@
+                                      pBallsType->dwGoodIndex, pBall->vPos.x, pBall->vPos.y, pBall->vPos.z, vSrc.x, vSrc.y,
+                                      vSrc.z);
+           
+          -            if (pBall->pParticle)
+          +            if (pBall->pParticle && traceSegment)
+                       {
+                           CVECTOR vDir = !(vSrc - vDst);
+                           pBall->pParticle->SetEmitter(pBall->vPos, vDir);
+          @@ -317,6 +332,9 @@
+                           }
+                       }
+           
+          +            // Clip first; never trace a projectile past the configured cap.
+          +            if (traceSegment)
+          +            {
+                       // sail trace
+                       if (pSail)
+                           pSail->Cannon_Trace(pBall->iBallOwner, vSrc, vDst);
+          @@ -345,9 +363,10 @@
+                       // sea trace
+                       if (fRes > 1.0f && pSea)
+                           fRes = pSea->Cannon_Trace(pBall->iBallOwner, vSrc, vDst);
+          -
+          -            // delete ball
+          -            if (fRes <= 1.0f)
+          +            }
+          +
+          +            // delete ball on impact or at the exact horizontal range limit
+          +            if (fRes <= 1.0f || expired)
+                       {
+                           if (!pBall->sBallEvent.empty())
+                           {
+          STORM_BNH_V57_PATCH
+          git apply --check "$RUNNER_TEMP/range-sight-v57.patch"
+          git apply "$RUNNER_TEMP/range-sight-v57.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -9188,70 +9528,66 @@ jobs:
             throw "engine.exe fehlt im Build-Verzeichnis"
           }
 
-      - name: V55 Skriptpatch zum Engine-Artefakt hinzufuegen
+      - name: V57 Skriptpatch zum Engine-Artefakt hinzufuegen
         shell: bash
         run: |
-          base64 -d > build/default/Release/BNH-Talente-V55.zip <<'BNH_V55_SCRIPT_ZIP'
-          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
-          BNH_V55_SCRIPT_ZIP
+          base64 -d > build/default/Release/BNH-Reichweite-Sicht-V57.zip <<'BNH_V57_SCRIPT_ZIP'
+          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
+          AAAAAA==
+          BNH_V57_SCRIPT_ZIP
 
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v55-Windows-x64
+          name: BNH-Schusssektoren-v57-Windows-x64
           path: build/default/Release/
           if-no-files-found: error

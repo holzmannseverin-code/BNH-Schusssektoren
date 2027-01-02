@@ -1,4 +1,4 @@
-name: BNH Schusssektoren V57 - Kanonenreichweite und freie Sicht
+name: BNH Schusssektoren V59 - Moralbalken
 
 on:
   workflow_dispatch:
@@ -9499,6 +9499,238 @@ jobs:
           git apply --check "$RUNNER_TEMP/range-sight-v57.patch"
           git apply "$RUNNER_TEMP/range-sight-v57.patch"
 
+      - name: Moralbalken V59
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/morale-v59.patch" <<'STORM_BNH_V59_PATCH'
+          --- /dev/null
+          +++ b/src/libs/battle_interface/include/crew_morale_display.h
+          @@ -0,0 +1,59 @@
+          +#pragma once
+          +#include <cmath>
+          +#include <cstdint>
+          +#include <string>
+          +#include "attributes.h"
+          +
+          +namespace crew_morale_display
+          +{
+          +constexpr float maximum = 99.f; // BNH PROGRAM/Characters/characters.h
+          +constexpr uint32_t gold = 0xffe6bc53u;
+          +
+          +inline bool Valid(float value)
+          +{
+          +    return std::isfinite(value) && value >= 0.f && value <= maximum;
+          +}
+          +
+          +inline float Fraction(float value)
+          +{
+          +    return Valid(value) ? value / maximum : 0.f;
+          +}
+          +
+          +inline float Read(const ATTRIBUTES *ship, bool combatPrecision)
+          +{
+          +    if (!ship)
+          +        return -1.f;
+          +    const auto *crew = ship->GetAttributeClass("Crew");
+          +    const float morale = crew ? crew->GetAttributeAsFloat("Morale", -1.f) : -1.f;
+          +    if (!Valid(morale))
+          +        return -1.f;
+          +    // NPC morale checks keep a more precise live value in seatime.tempmorale.
+          +    // Only use it when the integer ship morale matches, so a stale cache
+          +    // (e.g. after a transfer or a loaded save) cannot replace current morale.
+          +    if (combatPrecision)
+          +    {
+          +        const auto *character = ship->GetParent();
+          +        const auto *seatime = character ? character->GetAttributeClass("seatime") : nullptr;
+          +        const float exact = seatime ? seatime->GetAttributeAsFloat("tempmorale", -1.f) : -1.f;
+          +        if (Valid(exact) && std::floor(exact) == morale)
+          +            return exact;
+          +    }
+          +    return morale;
+          +}
+          +
+          +inline std::string Label(float morale)
+          +{
+          +    if (!Valid(morale))
+          +        return "-";
+          +    // One decimal for fractional combat morale. Do not round a value just
+          +    // above a surrender limit down to 22.0 / 30.0.
+          +    int tenths = static_cast<int>(std::lround(morale * 10.f));
+          +    if ((tenths == 220 && morale > 22.f) || (tenths == 300 && morale > 30.f))
+          +        ++tenths;
+          +    const int whole = tenths / 10;
+          +    const int tenth = tenths % 10;
+          +    if (tenth == 0)
+          +        return std::to_string(whole);
+          +    return std::to_string(whole) + "," + std::to_string(tenth);
+          +}
+          +}
+          --- a/src/libs/battle_interface/src/sea/battle_ship_sign.cpp
+          +++ b/src/libs/battle_interface/src/sea/battle_ship_sign.cpp
+          @@ -1,6 +1,7 @@
+           #include "battle_ship_sign.h"
+           #include "bottom_hud_scale.h"
+           #include "ship_class_badge.h"
+          +#include "crew_morale_display.h"
+           
+           #include <algorithm>
+           #include <array>
+          @@ -32,9 +33,9 @@
+                   !std::isfinite(screenBottom) || screenBottom <= 0.f)
+                   return result;
+           
+          -    // Each card needs a portrait, three bars, their spacing and a small gap.
+          +    // Each card needs a portrait, four bars, their spacing and a small gap.
+               const float unit = iconHeight / 64.f;
+          -    const float cardHeight = iconHeight + 29.f * unit;
+          +    const float cardHeight = iconHeight + 38.f * unit;
+               const float gap = 7.f * unit;
+               const float stackHeight = count * cardHeight + (count - 1) * gap;
+               const float topLimit = screenBottom + (12.f - screenBottom) / bottom_hud::scale;
+          @@ -132,7 +133,7 @@
+                   }
+                   nStartV += m_nBackSquareQ * 4;
+           
+          -        // The same three horizontal bars are rendered separately for every
+          +        // The same four horizontal bars are rendered separately for every
+                   // ship; no legacy vertical side bars remain in the buffer.
+                   // ship class
+                   if (m_nShipClassSquareQ > 0)
+          @@ -160,14 +161,16 @@
+                       FleetFraction(attr->GetAttributeAsFloat("HP", 0.f), maxValue("HP", static_cast<float>(ship->maxHP))),
+                       FleetFraction(attr->GetAttributeAsFloat("SP", 0.f), maxValue("SP", static_cast<float>(ship->maxSP))),
+                       FleetFraction(crew ? crew->GetAttributeAsFloat("quantity", 0.f) : 0.f,
+          -                          maxValue("MaxCrew", static_cast<float>(ship->maxCrew)))};
+          +                          maxValue("MaxCrew", static_cast<float>(ship->maxCrew))),
+          +            crew_morale_display::Fraction(crew_morale_display::Read(attr, false))};
+                   const uint32_t colors[] = {
+                       ARGB(255, 220, 75, 58),   // hull: red
+                       ARGB(255, 84, 157, 241),  // sails: blue
+          -            ARGB(255, 109, 191, 95)  // crew: green
+          +            ARGB(255, 109, 191, 95), // crew: green
+          +            crew_morale_display::gold // morale: gold
+                   };
+           
+          -        // Three identical bars directly above each portrait.
+          +        // Four bars directly above each portrait; gold morale is nearest the ship.
+                   const auto iconCenter = m_Ship[n].pntPos + m_pntShipOffset;
+                   const auto iconSize = FleetSize(m_pntShipIconSize);
+                   const float width = iconSize.x;
+          @@ -178,10 +181,10 @@
+                   const float left = iconCenter.x - width * 0.5f;
+                   const float right = left + width;
+                   const float bottom = iconCenter.y - iconSize.y * 0.5f - 4.f * scale;
+          -        const float firstTop = bottom - 3.f * height - 2.f * gap;
+          +        const float firstTop = bottom - 4.f * height - 3.f * gap;
+           
+                   // A maximum of 3 rectangles per bar, 6 vertices per rectangle.
+          -        std::array<BI_COLORONLY_VERTEX, 54> vertices{};
+          +        std::array<BI_COLORONLY_VERTEX, 72> vertices{};
+                   size_t count = 0;
+                   const auto rect = [&](float x1, float y1, float x2, float y2, uint32_t color) {
+                       if (x2 <= x1 || y2 <= y1)
+          @@ -197,7 +200,7 @@
+                       vertices[count++] = bl;
+                       vertices[count++] = br;
+                   };
+          -        for (int i = 0; i < 3; ++i)
+          +        for (int i = 0; i < 4; ++i)
+                   {
+                       const float top = firstTop + i * (height + gap);
+                       rect(left, top, right, top + height, ARGB(230, 115, 111, 98));
+          @@ -236,7 +239,7 @@
+               }
+           
+               // Use the already-collected class for each fleet ship. The badge follows
+          -    // the same portrait geometry as the scaled three-bar fleet layout.
+          +    // the same portrait geometry as the scaled four-bar fleet layout.
+               for (int32_t n = 0; n < m_nShipQuantity; ++n)
+               {
+                   const auto center = m_Ship[n].pntPos + m_pntShipOffset;
+          --- a/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          +++ b/src/libs/battle_interface/src/spyglass/spyglass.cpp
+          @@ -1,4 +1,5 @@
+           #include "spyglass.h"
+          +#include "crew_morale_display.h"
+           #include "bi_utils.h"
+           #include "../image/image.h"
+           #include "../image/img_render.h"
+          @@ -795,6 +796,7 @@
+               };
+               const float crewNow = crew ? crew->GetAttributeAsFloat("quantity", -1.f) : -1.f;
+               const float crewMax = maximum("MaxCrew", static_cast<float>(target->maxCrew));
+          +    const float morale = crew_morale_display::Read(attr, !target->isMyShip);
+               const int32_t values[] = {
+                   StatusPercent(attr->GetAttributeAsFloat("HP", -1.f), maximum("HP", static_cast<float>(target->maxHP))),
+                   StatusPercent(attr->GetAttributeAsFloat("SP", -1.f), maximum("SP", static_cast<float>(target->maxSP))),
+          @@ -802,7 +804,7 @@
+                   StatusCannons(attr, stats, m_nReportedCannons)
+               };
+           
+          -    // Four tiles above the original class badge, aligned at the left of
+          +    // Four tiles and a morale bar above the original class badge, aligned at the left of
+               // the ship portrait. At lower resolutions shrink to the available space.
+               const auto &icon = m_ShipImage.rPos;
+               const float bottom = static_cast<float>(std::min(icon.top, m_Class.rPos.top));
+          @@ -810,7 +812,7 @@
+               D3DVIEWPORT9 vp{};
+               rs->GetViewport(&vp);
+               const float viewportWidth = vp.Width ? static_cast<float>(vp.Width) : 1024.f;
+          -    const float scale = std::min({(icon.bottom - icon.top) / 64.f, (bottom - 4.f) / 120.f,
+          +    const float scale = std::min({(icon.bottom - icon.top) / 64.f, (bottom - 4.f) / 144.f,
+                                             std::max(16.f, viewportWidth * 0.30f - left - 4.f) / 312.f});
+               if (scale <= 0.f)
+                   return false;
+          @@ -820,7 +822,8 @@
+               const float textHeight = 19.f * scale;
+               const float secondaryHeight = 13.f * scale;
+               const float labelHeight = 13.f * scale;
+          -    const float top = bottom - (side + labelHeight + textHeight + secondaryHeight + 5.f * gap);
+          +    const float moraleHeight = 16.f * scale;
+          +    const float top = bottom - (side + labelHeight + textHeight + secondaryHeight + 7.f * gap + moraleHeight);
+               const float fontHeight = static_cast<float>(rs->CharHeight(m_txtShipType.nFontID));
+               const int32_t font = m_txtShipType.nFontID;
+           
+          @@ -886,6 +889,35 @@
+                   print(2, std::to_string(static_cast<int32_t>(std::lround(crewNow))) + "/" +
+                            std::to_string(static_cast<int32_t>(std::lround(crewMax))),
+                         top + side + labelHeight + textHeight + 3.f * gap, secondaryHeight, 0xffffe8b5);
+          +
+          +    // Keep the new bar below all four tiles. It has a fixed label and exact
+          +    // morale number, not a percent (the surrender limits are raw points).
+          +    const float row = top + side + labelHeight + textHeight + secondaryHeight + 5.f * gap;
+          +    print(0, "Moral", row + scale, labelHeight, 0xffffe8b5);
+          +    const auto moraleText = crew_morale_display::Label(morale);
+          +    print(3, moraleText, row, moraleHeight,
+          +          crew_morale_display::Valid(morale) ? crew_morale_display::gold : 0xffb0b0b0u);
+          +    const float barLeft = left + cell + gap;
+          +    const float barRight = left + 3.f * cell - gap;
+          +    const float barTop = row + 2.5f * scale;
+          +    const float barBottom = row + moraleHeight - 2.5f * scale;
+          +    const auto rect = [&](float l, float t, float r, float b, uint32_t color) {
+          +        if (r <= l || b <= t)
+          +            return;
+          +        const BI_COLORONLY_VERTEX quad[4] = {
+          +            {CVECTOR(l, t, 1.f), 0.5f, color}, {CVECTOR(l, b, 1.f), 0.5f, color},
+          +            {CVECTOR(r, t, 1.f), 0.5f, color}, {CVECTOR(r, b, 1.f), 0.5f, color}
+          +        };
+          +        rs->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, BI_COLORONLY_VERTEX_FORMAT, 2,
+          +                            quad, sizeof(BI_COLORONLY_VERTEX), "battle_only_color");
+          +    };
+          +    const float edge = scale;
+          +    rect(barLeft, barTop, barRight, barBottom, 0xe6736f62u);
+          +    rect(barLeft + edge, barTop + edge, barRight - edge, barBottom - edge, 0xe6121317u);
+          +    if (crew_morale_display::Valid(morale))
+          +        rect(barLeft + edge, barTop + edge,
+          +             barLeft + edge + (barRight - barLeft - 2.f * edge) * crew_morale_display::Fraction(morale),
+          +             barBottom - edge, crew_morale_display::gold);
+               return true;
+           }
+           
+          STORM_BNH_V59_PATCH
+          git apply --check "$RUNNER_TEMP/morale-v59.patch"
+          git apply "$RUNNER_TEMP/morale-v59.patch"
+
       - name: Visual Studio x64 konfigurieren
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -9585,9 +9817,83 @@ jobs:
           AAAAAA==
           BNH_V57_SCRIPT_ZIP
 
+      - name: Optionalen V58 Skriptpatch zum Artefakt hinzufuegen
+        shell: bash
+        run: |
+          base64 -d > build/default/Release/BNH-Kapitulation-V58.zip <<'BNH_V58_SCRIPT_ZIP'
+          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
+          AAAAAA==
+          BNH_V58_SCRIPT_ZIP
+
       - name: Engine als ZIP bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: BNH-Schusssektoren-v57-Windows-x64
+          name: BNH-Schusssektoren-v59-Windows-x64
           path: build/default/Release/
           if-no-files-found: error
